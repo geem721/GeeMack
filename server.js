@@ -10,12 +10,45 @@ import deepgramSdk from '@deepgram/sdk';
 const { createClient, LiveTranscriptionEvents } = deepgramSdk;
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import twilio from 'twilio';
+import Stripe from 'stripe';
 import nodemailer from 'nodemailer';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const app = express();
+
+// --- Stripe client + webhook -----------------------------------------------------
+// TEST MODE ONLY until EIN -> bank -> Stripe business verification is fully done (see
+// PROJECT_LOG.md, 2026-10-26 entries). STRIPE_SECRET_KEY must stay a sk_test_... key
+// until that chain is complete; switching to a live key happens together with removing
+// ACCESS_ALLOWLIST_EMAILS, as one deliberate step, never separately.
+// Defensive on purpose: unset until the Stripe account exists, and this must not crash
+// the whole app (talkbridge is a live PM2 process for real allowlisted users) just
+// because billing isn't wired up yet.
+const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
+
+// Must be registered before the global express.json() below, with its own raw-body
+// parser -- Stripe's signature check needs the exact raw bytes, which express.json()
+// would otherwise already have consumed and parsed by the time any route handler ran.
+app.post('/api/billing/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+  if (!stripe) return res.status(503).json({ error: 'Billing not configured yet.' });
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET);
+  } catch (err) {
+    console.error('[billing] webhook signature verification failed:', err.message);
+    return res.status(400).send(`Webhook Error: ${err.message}`);
+  }
+  try {
+    await handleStripeEvent(event);
+  } catch (err) {
+    console.error('[billing] webhook handling failed:', event.type, err.message);
+    // Still 200 -- Stripe retries on non-2xx, and a bug in our own handling shouldn't
+    // make Stripe hammer the endpoint. Errors are logged above to catch manually.
+  }
+  res.json({ received: true });
+});
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
@@ -140,13 +173,17 @@ const FIREBASE_DB_URL = process.env.FIREBASE_DB_URL;
 const APP_BASE_URL = process.env.APP_BASE_URL || 'https://app.talk-bridge.org';
 const APP_WS_BASE = APP_BASE_URL.replace(/^http/, 'ws');
 const FIREBASE_DB_SECRET = process.env.FIREBASE_DB_SECRET;
-const MONTHLY_TRANSLATE_CAP = 574;
+// Oct 26 2026: per-plan allowances replace the flat 574 cap (see PLANS below).
+const TRANSLATION_UNIT_CHARS = 1000;      // 1 translation = up to 1,000 characters (~150 words)
+const DOC_PAGE_CHARS = 3000;              // 1 document page = 3,000 characters (~500 words)
+const MAX_TRANSLATE_REQUEST_CHARS = 5000; // hard ceiling per request (Documents splits into pages)
+const MAX_DOCUMENT_REQUEST_CHARS = 6000;
 function currentMonthKey() {
   const d = new Date();
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
 }
-async function getMonthlyTranslateUsage(uid) {
-  const url = `${FIREBASE_DB_URL}/usage/${uid}/${currentMonthKey()}/count.json?auth=${FIREBASE_DB_SECRET}`;
+async function getMonthlyTranslateUsage(uid, field = 'count') {
+  const url = `${FIREBASE_DB_URL}/usage/${uid}/${currentMonthKey()}/${field}.json?auth=${FIREBASE_DB_SECRET}`;
   try {
     const res = await fetch(url);
     const val = await res.json();
@@ -160,13 +197,13 @@ async function getMonthlyTranslateUsage(uid) {
     return 0;
   }
 }
-async function incrementMonthlyTranslateUsage(uid) {
+async function incrementMonthlyTranslateUsage(uid, amount = 1, field = 'count') {
   const url = `${FIREBASE_DB_URL}/usage/${uid}/${currentMonthKey()}.json?auth=${FIREBASE_DB_SECRET}`;
   try {
     const res = await fetch(url, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ count: { '.sv': { increment: 1 } } }),
+      body: JSON.stringify({ [field]: { '.sv': { increment: amount } } }),
     });
     const val = await res.json();
     if (!res.ok || (val && typeof val === 'object' && val.error)) {
@@ -217,10 +254,24 @@ app.post('/api/translate', async (req, res) => {
 
   const uid = await verifyFirebaseToken(req);
   if (!uid) return res.status(401).json({ error: 'Sign in required to translate.' });
-  const isCaption = purpose === 'caption' && typeof text === 'string' && text.length <= 500 && isInCall(uid);
-  const usage = isCaption ? 0 : await getMonthlyTranslateUsage(uid);
-  if (!isCaption && usage >= MONTHLY_TRANSLATE_CAP && !isOwnerExempt(req)) {
-    return res.status(429).json({ error: `Monthly translation limit reached (${MONTHLY_TRANSLATE_CAP}). Resets at the start of next month. (Option to purchase more credits coming soon.)` });
+  if (typeof text !== 'string') return res.status(400).json({ error: 'Text must be a string.' });
+  const isCaption = purpose === 'caption' && text.length <= 500 && isInCall(uid);
+  const isDocument = purpose === 'document';
+  const maxChars = isDocument ? MAX_DOCUMENT_REQUEST_CHARS : MAX_TRANSLATE_REQUEST_CHARS;
+  if (text.length > maxChars) {
+    return res.status(413).json({ error: isDocument
+      ? 'This part of the document is too long to translate in one piece.'
+      : `That's too much text for one translation (limit ${MAX_TRANSLATE_REQUEST_CHARS.toLocaleString()} characters). Use the Documents tab for longer text.` });
+  }
+  // Translations: 1 per 1,000 characters. Documents: 1 page per 3,000 characters.
+  const usageField = isDocument ? 'docPages' : 'count';
+  const usageUnits = Math.max(1, Math.ceil(text.length / (isDocument ? DOC_PAGE_CHARS : TRANSLATION_UNIT_CHARS)));
+  if (!isCaption && !isOwnerExempt(req)) {
+    const allowKey = isDocument ? 'docPages' : 'translations';
+    const [used, allow] = await Promise.all([getMonthlyTranslateUsage(uid, usageField), getAllowances(uid)]);
+    if (used >= allow[allowKey]) {
+      return res.status(429).json({ error: limitMessage(allowKey, allow[allowKey]) });
+    }
   }
 
   const LANG_NAMES = {
@@ -291,7 +342,7 @@ app.post('/api/translate', async (req, res) => {
 
     const toolUse = data.content?.find(b => b.type === 'tool_use' && b.name === 'provide_translation');
     if (toolUse?.input?.translation !== undefined) {
-      (isCaption ? incrementMonthlyCaptionCount(uid) : incrementMonthlyTranslateUsage(uid));
+      (isCaption ? incrementMonthlyCaptionCount(uid) : incrementMonthlyTranslateUsage(uid, usageUnits, usageField));
       return res.status(200).json(toolUse.input);
     }
 
@@ -299,7 +350,7 @@ app.post('/api/translate', async (req, res) => {
     // safety net rather than a hard 500 if the API ever returns a plain text block
     // instead (e.g. a refusal).
     const raw = data.content?.find(b => b.type === 'text')?.text || '';
-    (isCaption ? incrementMonthlyCaptionCount(uid) : incrementMonthlyTranslateUsage(uid));
+    (isCaption ? incrementMonthlyCaptionCount(uid) : incrementMonthlyTranslateUsage(uid, usageUnits, usageField));
     return res.status(200).json({
       detected: srcLang,
       detectedName: srcName,
@@ -312,19 +363,222 @@ app.post('/api/translate', async (req, res) => {
 });
 
 // =====================================================================================
-// Phone / Video Call monthly usage caps -- Sept 8 2026 (Greg's call): prevent a user
-// from running up Twilio/Deepgram/TTS charges beyond what the Starter tier's $27.99/mo
-// actually covers. Same fail-open RTDB pattern as the 574/mo translate cap above: an
-// RTDB error logs clearly and lets the request through rather than blocking real usage
-// over an infra hiccup. Sized from TalkBridge_Cost_Cap_Model.xlsx (Tier Caps sheet,
-// Starter row): 35 min/mo domestic phone, 13 min/mo international phone, 609 min/mo
-// video. Every account gets the Starter allotment for now -- there's no live
-// tier-selection or billing yet (blocked on LLC formation), so this is the same flat
-// free/beta cap approach already used for the 574 translate cap.
 // =====================================================================================
-const PHONE_DOMESTIC_CAP_SEC = 35 * 60;
-const PHONE_INTL_CAP_SEC = 13 * 60;
-const VIDEO_MONTHLY_CAP_SEC = 609 * 60;
+// PLANS -- Oct 26 2026, from TalkBridge_Plans_Model_v2.xlsx (fixed allowances, no credits).
+// Every allowance is usable together; each plan clears 1.5x its combined worst-case cost
+// after a 15% app-store fee. Plan name lives at billing/{uid}/plan (server/billing-written
+// only); top-ups at billing/{uid}/topups/{yyyy-mm}/{key}, added on top for that month.
+// No plan on file = starter during beta; = zero allowances once BILLING_REQUIRE_PLAN=true.
+// Never unlimited.
+// =====================================================================================
+const PLANS = {
+  starter:      { translations: 400,  docPages: 25,  videoMin: 250,  domesticMin: 15, intlMin: 0 },
+  professional: { translations: 1000, docPages: 75,  videoMin: 500,  domesticMin: 30, intlMin: 5 },
+  enterprise:   { translations: 2500, docPages: 200, videoMin: 1500, domesticMin: 60, intlMin: 10 },
+};
+const ALLOWANCE_LABELS = {
+  translations: 'translations',
+  docPages: 'document pages',
+  videoMin: 'video call & meeting minutes',
+  domesticMin: 'US & Canada phone minutes',
+  intlMin: 'international phone minutes',
+};
+async function getBillingRecord(uid) {
+  try {
+    const res = await fetch(`${FIREBASE_DB_URL}/billing/${uid}.json?auth=${FIREBASE_DB_SECRET}`);
+    const val = await res.json();
+    if (!res.ok || (val && typeof val === 'object' && val.error)) {
+      console.error('[plans] billing read failed:', res.status, JSON.stringify(val));
+      return null;
+    }
+    return val && typeof val === 'object' ? val : null;
+  } catch (err) {
+    console.error('[plans] billing read failed:', err.message);
+    return null;
+  }
+}
+async function getAllowances(uid) {
+  const rec = await getBillingRecord(uid);
+  const planName = rec && PLANS[rec.plan] ? rec.plan : (BILLING_REQUIRE_PLAN ? 'none' : 'starter');
+  const topups = (rec && rec.topups && rec.topups[currentMonthKey()]) || {};
+  const out = { plan: planName };
+  for (const key of Object.keys(PLANS.starter)) {
+    const extra = Number(topups[key]);
+    out[key] = (PLANS[planName] ? PLANS[planName][key] : 0) + (Number.isFinite(extra) && extra > 0 ? extra : 0);
+  }
+  return out;
+}
+
+// --- Stripe billing: checkout + webhook -> billing/{uid}/plan and .../topups -------
+// Price IDs come from env so nothing Stripe-specific is hardcoded; any unset price
+// just makes that one plan/top-up unavailable (checkout route 400s on it), never crashes.
+// Each plan has a monthly and a yearly price (yearly = 10x monthly).
+const STRIPE_PLAN_PRICES = {
+  starter:      { month: process.env.STRIPE_PRICE_STARTER_MONTHLY,    year: process.env.STRIPE_PRICE_STARTER_YEARLY },
+  professional: { month: process.env.STRIPE_PRICE_PRO_MONTHLY,        year: process.env.STRIPE_PRICE_PRO_YEARLY },
+  enterprise:   { month: process.env.STRIPE_PRICE_ENTERPRISE_MONTHLY, year: process.env.STRIPE_PRICE_ENTERPRISE_YEARLY },
+};
+// Dec 11 2026: BILLING_REQUIRE_PLAN=true (flip it together with removing
+// ACCESS_ALLOWLIST_EMAILS at launch) = an account with no paid plan gets zero allowances
+// and must subscribe. Unset = beta behavior: no plan on file is treated as starter.
+const BILLING_REQUIRE_PLAN = process.env.BILLING_REQUIRE_PLAN === 'true';
+// amount added per top-up purchase, matching TalkBridge_Plans_Model_v2.xlsx Top-Ups tab
+const TOPUP_PRICES = {
+  translations: { priceId: process.env.STRIPE_PRICE_TOPUP_TRANSLATIONS, amount: 250 },
+  docPages:     { priceId: process.env.STRIPE_PRICE_TOPUP_DOCUMENTS,     amount: 50  },
+  videoMin:     { priceId: process.env.STRIPE_PRICE_TOPUP_VIDEO,     amount: 250 },
+  domesticMin:  { priceId: process.env.STRIPE_PRICE_TOPUP_PHONE_US,  amount: 30  },
+  intlMin:      { priceId: process.env.STRIPE_PRICE_TOPUP_PHONE_INTL,      amount: 15  },
+};
+// reverse lookups: Stripe price ID -> our plan/topup key, built once at startup
+const PRICE_TO_PLAN = Object.fromEntries(
+  Object.entries(STRIPE_PLAN_PRICES).flatMap(([k, p]) => [p.month, p.year].filter(Boolean).map((id) => [id, k]))
+);
+
+async function firebaseAdminGet(path) {
+  const res = await fetch(`${FIREBASE_DB_URL}/${path}.json?auth=${FIREBASE_DB_SECRET}`);
+  const val = await res.json();
+  if (!res.ok) throw new Error(`firebase GET ${path} failed: ${res.status} ${JSON.stringify(val)}`);
+  return val;
+}
+async function firebaseAdminPut(path, value) {
+  const res = await fetch(`${FIREBASE_DB_URL}/${path}.json?auth=${FIREBASE_DB_SECRET}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(value),
+  });
+  const val = await res.json();
+  if (!res.ok) throw new Error(`firebase PUT ${path} failed: ${res.status} ${JSON.stringify(val)}`);
+  return val;
+}
+
+app.post('/api/billing/create-checkout-session', async (req, res) => {
+  if (!stripe) return res.status(503).json({ error: 'Billing not configured yet.' });
+  const uid = await verifyFirebaseToken(req);
+  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
+  const { type, key, interval } = req.body || {};
+  try {
+    const billing = (await firebaseAdminGet(`billing/${uid}`)) || {};
+    const customerOpt = billing.stripeCustomerId ? { customer: billing.stripeCustomerId } : {};
+    if (type === 'plan') {
+      const prices = STRIPE_PLAN_PRICES[key];
+      const priceId = prices && prices[interval === 'year' ? 'year' : 'month'];
+      if (!priceId) return res.status(400).json({ error: 'Unknown or unavailable plan.' });
+      if (billing.plan && billing.stripeSubscriptionId) return res.status(409).json({ error: 'You already have a plan. Use Manage billing to change or cancel it.' });
+      const session = await stripe.checkout.sessions.create({
+        mode: 'subscription',
+        line_items: [{ price: priceId, quantity: 1 }],
+        ...customerOpt,
+        client_reference_id: uid,
+        metadata: { uid, type: 'plan', planKey: key },
+        subscription_data: { metadata: { uid, planKey: key } },
+        success_url: `${APP_BASE_URL}/?billing=success`,
+        cancel_url: `${APP_BASE_URL}/?billing=cancelled`,
+      });
+      return res.json({ url: session.url });
+    }
+    if (type === 'topup') {
+      const cfg = TOPUP_PRICES[key];
+      if (!cfg || !cfg.priceId) return res.status(400).json({ error: 'Unknown or unavailable top-up.' });
+      if (BILLING_REQUIRE_PLAN && !billing.plan) return res.status(403).json({ error: "Choose a plan first. Top-ups add to your plan's monthly allowance." });
+      const session = await stripe.checkout.sessions.create({
+        mode: 'payment',
+        line_items: [{ price: cfg.priceId, quantity: 1 }],
+        ...customerOpt,
+        client_reference_id: uid,
+        metadata: { uid, type: 'topup', topupKey: key },
+        success_url: `${APP_BASE_URL}/?billing=success`,
+        cancel_url: `${APP_BASE_URL}/?billing=cancelled`,
+      });
+      return res.json({ url: session.url });
+    }
+    return res.status(400).json({ error: 'type must be "plan" or "topup".' });
+  } catch (err) {
+    console.error('[billing] create-checkout-session failed:', err.message);
+    return res.status(500).json({ error: 'Could not start checkout.' });
+  }
+});
+
+// Customer portal: subscriber can switch plan/interval, update card, or cancel.
+// Plan changes come back through customer.subscription.updated (PRICE_TO_PLAN).
+app.post('/api/billing/portal', async (req, res) => {
+  if (!stripe) return res.status(503).json({ error: 'Billing not configured yet.' });
+  const uid = await verifyFirebaseToken(req);
+  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
+  try {
+    const customerId = await firebaseAdminGet(`billing/${uid}/stripeCustomerId`);
+    if (!customerId) return res.status(400).json({ error: 'No billing account yet. Choose a plan first.' });
+    const session = await stripe.billingPortal.sessions.create({ customer: customerId, return_url: `${APP_BASE_URL}/?billing=portal` });
+    return res.json({ url: session.url });
+  } catch (err) {
+    console.error('[billing] portal session failed:', err.message);
+    return res.status(500).json({ error: 'Could not open billing.' });
+  }
+});
+
+async function handleStripeEvent(event) {
+  switch (event.type) {
+    case 'checkout.session.completed': {
+      const session = event.data.object;
+      const uid = session.metadata && session.metadata.uid;
+      if (!uid) { console.error('[billing] checkout.session.completed with no uid in metadata, session', session.id); return; }
+      if (session.metadata.type === 'plan') {
+        const planKey = session.metadata.planKey;
+        if (!PLANS[planKey]) { console.error('[billing] unknown planKey on session', session.id, planKey); return; }
+        await firebaseAdminPut(`billing/${uid}/plan`, planKey);
+        await firebaseAdminPut(`billing/${uid}/stripeCustomerId`, session.customer);
+        await firebaseAdminPut(`billing/${uid}/stripeSubscriptionId`, session.subscription);
+        console.log(`[billing] uid=${uid} plan -> ${planKey}`);
+      } else if (session.metadata.type === 'topup') {
+        const topupKey = session.metadata.topupKey;
+        const cfg = TOPUP_PRICES[topupKey];
+        if (!cfg) { console.error('[billing] unknown topupKey on session', session.id, topupKey); return; }
+        const monthKey = currentMonthKey();
+        const existing = await firebaseAdminGet(`billing/${uid}/topups/${monthKey}/${topupKey}`);
+        const newTotal = (Number.isFinite(existing) ? existing : 0) + cfg.amount;
+        await firebaseAdminPut(`billing/${uid}/topups/${monthKey}/${topupKey}`, newTotal);
+        console.log(`[billing] uid=${uid} topup ${topupKey} -> ${newTotal} (this month)`);
+      }
+      break;
+    }
+    case 'customer.subscription.updated': {
+      const sub = event.data.object;
+      const uid = sub.metadata && sub.metadata.uid;
+      if (!uid) return;
+      // Portal "pause" keeps status 'active' but sets pause_collection -- treat it as no plan
+      // until resumed (resume clears pause_collection and this branch restores the plan).
+      if ((sub.status === 'active' || sub.status === 'trialing') && !sub.pause_collection) {
+        const priceId = sub.items && sub.items.data[0] && sub.items.data[0].price && sub.items.data[0].price.id;
+        const planKey = PRICE_TO_PLAN[priceId];
+        if (planKey) {
+          await firebaseAdminPut(`billing/${uid}/plan`, planKey);
+          console.log(`[billing] uid=${uid} plan updated -> ${planKey}`);
+        }
+      } else if (sub.pause_collection || ['canceled', 'unpaid', 'incomplete_expired', 'paused'].includes(sub.status)) {
+        await firebaseAdminPut(`billing/${uid}/plan`, null);
+        console.log(`[billing] uid=${uid} subscription ${sub.pause_collection ? 'paused' : sub.status} -> plan cleared (no plan)`);
+      }
+      break;
+    }
+    case 'customer.subscription.deleted': {
+      const sub = event.data.object;
+      const uid = sub.metadata && sub.metadata.uid;
+      if (!uid) return;
+      await firebaseAdminPut(`billing/${uid}/plan`, null);
+      console.log(`[billing] uid=${uid} subscription deleted -> plan cleared (no plan)`);
+      break;
+    }
+    default:
+      // Unhandled event types are fine to ignore -- Stripe sends many we don't act on.
+      break;
+  }
+}
+
+function limitMessage(key, limit) {
+  const label = ALLOWANCE_LABELS[key];
+  if (!limit) return `Your account doesn't include ${label} right now. Choose or upgrade a plan to use this.`;
+  return `You've used all ${limit.toLocaleString()} ${label} for this month. Add a top-up or upgrade your plan to keep going, or wait for your allowance to reset at the start of next month.`;
+}
 // Hard per-call safety net independent of the monthly cap -- caps any single call at
 // 90 minutes so one forgotten/stuck-open call can't itself blow past a user's whole
 // monthly allotment before the after-the-fact usage increment (below) ever runs.
@@ -419,8 +673,9 @@ app.post('/api/livekit-token', async (req, res) => {
   const uid = await verifyFirebaseToken(req);
   if (!uid) return res.status(401).json({ error: 'Sign in required for Video Call.' });
   const videoUsageSec = await getMonthlyVideoUsageSec(uid);
-  if (videoUsageSec >= VIDEO_MONTHLY_CAP_SEC && !isOwnerExempt(req)) {
-    return res.status(429).json({ error: `Monthly video call limit reached (${Math.round(VIDEO_MONTHLY_CAP_SEC / 60)} min). Resets at the start of next month. (Option to purchase more credits coming soon.)` });
+  const videoAllow = await getAllowances(uid);
+  if (videoUsageSec >= videoAllow.videoMin * 60 && !isOwnerExempt(req)) {
+    return res.status(429).json({ error: limitMessage('videoMin', videoAllow.videoMin) });
   }
   markInCall(uid);
   try {
@@ -764,8 +1019,9 @@ app.post('/api/meetings/:id/token', async (req, res) => {
   if (!meeting) return res.status(404).json({ error: 'Meeting not found.' });
   if (meeting.status === 'ended') return res.status(410).json({ error: 'This meeting has ended.' });
   const videoUsageSec = await getMonthlyVideoUsageSec(uid);
-  if (videoUsageSec >= VIDEO_MONTHLY_CAP_SEC && !isOwnerExempt(req)) {
-    return res.status(429).json({ error: `Monthly video call limit reached (${Math.round(VIDEO_MONTHLY_CAP_SEC / 60)} min). Resets at the start of next month. (Option to purchase more credits coming soon.)` });
+  const videoAllow = await getAllowances(uid);
+  if (videoUsageSec >= videoAllow.videoMin * 60 && !isOwnerExempt(req)) {
+    return res.status(429).json({ error: limitMessage('videoMin', videoAllow.videoMin) });
   }
   markInCall(uid);
   try {
@@ -861,8 +1117,9 @@ app.post('/api/videocall/heartbeat', async (req, res) => {
   await incrementMonthlyVideoUsageSec(uid, VIDEO_HEARTBEAT_SEC);
   markInCall(uid);
   const usageSec = await getMonthlyVideoUsageSec(uid);
-  if (usageSec >= VIDEO_MONTHLY_CAP_SEC) {
-    return res.status(200).json({ ok: false, error: `Monthly video call limit reached (${Math.round(VIDEO_MONTHLY_CAP_SEC / 60)} min). Resets at the start of next month. (Option to purchase more credits coming soon.)` });
+  const hbAllow = await getAllowances(uid);
+  if (usageSec >= hbAllow.videoMin * 60 && !isOwnerExempt(req)) {
+    return res.status(200).json({ ok: false, error: limitMessage('videoMin', hbAllow.videoMin) });
   }
   return res.status(200).json({ ok: true });
 });
@@ -999,11 +1256,16 @@ app.post('/api/call/bridge', async (req, res) => {
   // outside it (UK/Germany/France/Japan -- the rest of V1 scope). Matches the cost
   // model's own "both legs domestic" vs "worst-case route" assumption.
   const route = (isNanpNumber(partyA) && isNanpNumber(partyB)) ? 'domestic' : 'international';
-  const capSec = route === 'domestic' ? PHONE_DOMESTIC_CAP_SEC : PHONE_INTL_CAP_SEC;
+  const phoneKey = route === 'domestic' ? 'domesticMin' : 'intlMin';
+  const phoneAllow = await getAllowances(uid);
+  const capSec = phoneAllow[phoneKey] * 60;
   const usageSec = await getMonthlyPhoneUsageSec(uid, route);
-  if (usageSec >= capSec && !isOwnerExempt(req)) {
-    return res.status(429).json({ error: `Monthly ${route} phone limit reached (${Math.round(capSec / 60)} min). Resets at the start of next month. (Option to purchase more credits coming soon.)` });
+  const phoneOwnerExempt = isOwnerExempt(req);
+  if (usageSec + 60 > capSec && !phoneOwnerExempt) {
+    return res.status(429).json({ error: limitMessage(phoneKey, phoneAllow[phoneKey]) });
   }
+  // A call can never run past the allowance: Twilio hangs up at what's left (90 min max).
+  const callTimeLimitSec = phoneOwnerExempt ? CALL_HARD_TIME_LIMIT_SEC : Math.min(CALL_HARD_TIME_LIMIT_SEC, capSec - usageSec);
 
   const room = `talkbridge-${Date.now()}`;
   const recordFlag = record ? '1' : '0';
@@ -1014,7 +1276,7 @@ app.post('/api/call/bridge', async (req, res) => {
       url: `${APP_BASE_URL}/api/call/stream-twiml?room=${encodeURIComponent(room)}&leg=A&lang=${encodeURIComponent(langA || 'en')}&record=${recordFlag}`,
       statusCallback: `${APP_BASE_URL}/api/call/status`,
       statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
-      timeLimit: CALL_HARD_TIME_LIMIT_SEC,
+      timeLimit: callTimeLimitSec,
       machineDetection: 'Enable',
       asyncAmd: true,
       asyncAmdStatusCallback: `${APP_BASE_URL}/api/call/amd-callback`,
@@ -1026,7 +1288,7 @@ app.post('/api/call/bridge', async (req, res) => {
       url: `${APP_BASE_URL}/api/call/stream-twiml?room=${encodeURIComponent(room)}&leg=B&lang=${encodeURIComponent(langB || 'es')}&record=${recordFlag}`,
       statusCallback: `${APP_BASE_URL}/api/call/status`,
       statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
-      timeLimit: CALL_HARD_TIME_LIMIT_SEC,
+      timeLimit: callTimeLimitSec,
       machineDetection: 'Enable',
       asyncAmd: true,
       asyncAmdStatusCallback: `${APP_BASE_URL}/api/call/amd-callback`,
