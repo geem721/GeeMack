@@ -1,6 +1,7 @@
 import { useAuth } from "../hooks/useAuth.js";
 import { useSettings } from "../hooks/useSettings.jsx";
 import "./Settings.css";
+import BillingSection from "../components/BillingSection.jsx";
 // Centralizes the behavior toggles Phase 1 (Translate) and Phase 2 (Camera OCR) shipped
 // as local, unpersisted state — see useSettings.jsx for why this reads/writes a shared,
 // persisted store instead. Account section reuses the same useAuth() every other tab
@@ -28,6 +29,7 @@ export default function Settings() {
           Sign Out
         </button>
       </div>
+      <BillingSection />
       <div className="quick-settings">
         <div className="settings-title">Translation</div>
         <label className="settings-checkbox">
@@ -78,9 +80,9 @@ export default function Settings() {
         </label>
       </div>
       <div className="settings-footer">
-        TalkBridge — React build
+        TalkBridge
         <br />
-        Powered by Claude AI
+        The All-In-One Translator
       </div>
     </div>
   );

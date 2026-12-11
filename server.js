@@ -499,6 +499,48 @@ app.post('/api/billing/create-checkout-session', async (req, res) => {
   }
 });
 
+// Billing status for the Settings > Plan & Billing section: plan, allowances, this
+// month's usage per allowance (video/phone seconds shown as minutes), and the catalog.
+app.get('/api/billing/status', async (req, res) => {
+  const uid = await verifyFirebaseToken(req);
+  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
+  try {
+    const [allow, transUsed, docUsed, videoSec, domSec, intlSec, billing] = await Promise.all([
+      getAllowances(uid),
+      getMonthlyTranslateUsage(uid, 'count'),
+      getMonthlyTranslateUsage(uid, 'docPages'),
+      getMonthlyVideoUsageSec(uid),
+      getMonthlyPhoneUsageSec(uid, 'domestic'),
+      getMonthlyPhoneUsageSec(uid, 'international'),
+      firebaseAdminGet(`billing/${uid}`).catch(() => null),
+    ]);
+    const { plan: effectivePlan, ...allowances } = allow;
+    res.json({
+      billingEnabled: !!stripe,
+      requirePlan: BILLING_REQUIRE_PLAN,
+      plan: (billing && billing.plan) || null,
+      effectivePlan,
+      hasCustomer: !!(billing && billing.stripeCustomerId),
+      exempt: isOwnerExempt(req),
+      month: currentMonthKey(),
+      allowances,
+      used: {
+        translations: transUsed,
+        docPages: docUsed,
+        videoMin: Math.round(videoSec / 60),
+        domesticMin: Math.round(domSec / 60),
+        intlMin: Math.round(intlSec / 60),
+      },
+      plans: PLANS,
+      planAvailable: Object.fromEntries(Object.entries(STRIPE_PLAN_PRICES).map(([k, p]) => [k, { month: !!p.month, year: !!p.year }])),
+      topups: Object.fromEntries(Object.entries(TOPUP_PRICES).map(([k, v]) => [k, { amount: v.amount, available: !!v.priceId }])),
+    });
+  } catch (err) {
+    console.error('[billing] status failed:', err.message);
+    res.status(500).json({ error: 'Could not load billing status.' });
+  }
+});
+
 // Customer portal: subscriber can switch plan/interval, update card, or cancel.
 // Plan changes come back through customer.subscription.updated (PRICE_TO_PLAN).
 app.post('/api/billing/portal', async (req, res) => {
