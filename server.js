@@ -541,6 +541,113 @@ app.get('/api/billing/status', async (req, res) => {
   }
 });
 
+// --- Account deletion (Google Play + Apple both require in-app account deletion) ------
+// Order matters: (1) require a sign-in within the last 5 minutes, (2) cancel any live
+// Stripe subscription, (3) delete the Firebase Auth login, (4) wipe the user's data.
+// Anything failing before step 3 aborts with nothing removed. Stripe customer + invoice
+// records are kept (tax records); the privacy policy says so. Owner accounts are refused
+// so a stray click can't remove an owner login.
+const FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || 'AIzaSyDDkUS5iEoFD9oI9_KH7KzcBqADrVWStQ4'; // public web key, same as web/src/firebase.js
+const LIVE_SUB_STATUSES = new Set(['active', 'trialing', 'past_due', 'unpaid', 'incomplete', 'paused']);
+const OWNER_EMAILS_FOR_DELETE = new Set(
+  (process.env.OWNER_EXEMPT_EMAILS || '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean)
+);
+app.post('/api/account/delete', async (req, res) => {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) return res.status(401).json({ error: 'Sign in required.' });
+  if (!req.body || req.body.confirm !== 'DELETE') return res.status(400).json({ error: 'Type DELETE to confirm.' });
+
+  let payload;
+  try {
+    ({ payload } = await jwtVerify(token, FIREBASE_JWKS, {
+      issuer: `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`,
+      audience: FIREBASE_PROJECT_ID,
+    }));
+  } catch (err) {
+    return res.status(401).json({ error: 'Sign in required.' });
+  }
+  const uid = payload.sub;
+  const email = (payload.email || '').toLowerCase();
+  if (OWNER_EMAILS_FOR_DELETE.has(email)) {
+    console.warn(`[account] refused delete for owner account ${email}`);
+    return res.status(403).json({ error: 'Owner accounts cannot be deleted from the app.' });
+  }
+  const authAgeSec = Math.floor(Date.now() / 1000) - Number(payload.auth_time || 0);
+  if (!payload.auth_time || authAgeSec > 300) {
+    return res.status(401).json({ error: 'Please confirm your password again, then retry.', reauth: true });
+  }
+  console.log(`[account] delete requested uid=${uid} email=${email}`);
+
+  // 1) Stop billing first, so a deleted account can never keep being charged.
+  try {
+    const billing = await firebaseAdminGet(`billing/${uid}`);
+    const customerId = billing && billing.stripeCustomerId;
+    if (customerId) {
+      if (!stripe) throw new Error('Stripe is not configured but the user has a Stripe customer');
+      const subs = await stripe.subscriptions.list({ customer: customerId, status: 'all', limit: 100 });
+      for (const sub of subs.data) {
+        if (LIVE_SUB_STATUSES.has(sub.status)) {
+          await stripe.subscriptions.cancel(sub.id);
+          console.log(`[account] uid=${uid} cancelled subscription ${sub.id}`);
+        }
+      }
+    }
+  } catch (err) {
+    console.error(`[account] uid=${uid} subscription cancel failed, aborting:`, err.message);
+    return res.status(502).json({ error: 'Could not cancel your subscription, so nothing was deleted. Please try again or contact support.' });
+  }
+
+  // 2) Delete the login (Identity Toolkit REST; no Admin SDK needed).
+  try {
+    const r = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:delete?key=${FIREBASE_WEB_API_KEY}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ idToken: token }),
+    });
+    if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      const code = (body && body.error && body.error.message) || `HTTP ${r.status}`;
+      console.error(`[account] uid=${uid} login delete failed: ${code}`);
+      if (code.includes('CREDENTIAL_TOO_OLD') || code.includes('TOKEN_EXPIRED')) {
+        return res.status(401).json({ error: 'Please confirm your password again, then retry.', reauth: true });
+      }
+      return res.status(502).json({ error: 'Could not delete your login. Any subscription was cancelled, but nothing else was removed. Please try again.' });
+    }
+  } catch (err) {
+    console.error(`[account] uid=${uid} login delete error:`, err.message);
+    return res.status(502).json({ error: 'Could not delete your login. Any subscription was cancelled, but nothing else was removed. Please try again.' });
+  }
+
+  // 3) Wipe data. Each path is wiped on its own; failures are logged for manual cleanup.
+  const failed = [];
+  const wipe = async (path) => {
+    try {
+      await firebaseAdminPut(path, null);
+    } catch (err) {
+      failed.push(path);
+      console.error(`[account] uid=${uid} wipe ${path} failed:`, err.message);
+    }
+  };
+  let meetingIds = [];
+  try {
+    const idx = await firebaseAdminGet(`userMeetings/${uid}`);
+    meetingIds = idx ? Object.keys(idx).filter((id) => /^[A-Za-z0-9_-]+$/.test(id)) : [];
+  } catch (err) {
+    failed.push(`userMeetings/${uid} (read)`);
+  }
+  for (const id of meetingIds) {
+    await wipe(`meetings/${id}`);
+    await wipe(`chats/${id}`);
+  }
+  for (const root of ['users', 'billing', 'usage', 'contacts', 'presence', 'userMeetings']) {
+    await wipe(`${root}/${uid}`);
+  }
+  if (failed.length) console.error(`[account] uid=${uid} email=${email} MANUAL CLEANUP NEEDED: ${failed.join(', ')}`);
+  console.log(`[account] deleted uid=${uid} email=${email} hostedMeetings=${meetingIds.length} wipeFailures=${failed.length}`);
+  return res.json({ ok: true });
+});
+
 // Customer portal: subscriber can switch plan/interval, update card, or cancel.
 // Plan changes come back through customer.subscription.updated (PRICE_TO_PLAN).
 app.post('/api/billing/portal', async (req, res) => {

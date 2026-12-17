@@ -2,6 +2,7 @@ import { useAuth } from "../hooks/useAuth.js";
 import { useSettings } from "../hooks/useSettings.jsx";
 import "./Settings.css";
 import BillingSection from "../components/BillingSection.jsx";
+import DeleteAccountSection from "../components/DeleteAccountSection.jsx";
 // Centralizes the behavior toggles Phase 1 (Translate) and Phase 2 (Camera OCR) shipped
 // as local, unpersisted state — see useSettings.jsx for why this reads/writes a shared,
 // persisted store instead. Account section reuses the same useAuth() every other tab
@@ -30,6 +31,7 @@ export default function Settings() {
         </button>
       </div>
       <BillingSection />
+      <DeleteAccountSection />
       <div className="quick-settings">
         <div className="settings-title">Translation</div>
         <label className="settings-checkbox">
