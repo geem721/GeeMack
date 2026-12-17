@@ -76,6 +76,7 @@ export default function CameraOCR() {
   const [translatedText, setTranslatedText] = useState("");
   const [detectedLangName, setDetectedLangName] = useState("");
   const [ocrError, setOcrError] = useState(null);
+  const [ocrProgress, setOcrProgress] = useState("");
   const [fullScreenOpen, setFullScreenOpen] = useState(false);
   const [singleCameraOnly, setSingleCameraOnly] = useState(false);
 
@@ -145,15 +146,52 @@ export default function CameraOCR() {
   // Tesseract.createWorker + worker.setParameters) crashed in production with
   // "Cannot read properties of null (reading 'setVariable')" -- reverted until the
   // correct API usage for this Tesseract.js build is confirmed. See conversation notes.
+  // Photos are scaled down before OCR (2400px max side is plenty for text; full-res
+  // 12MP+ photos made Tesseract crawl). Auto runs its language groups one at a time and
+  // stops early on a confident read, instead of running every group in parallel (that
+  // parallel run on a full-res photo was the laptop "hang").
+  const OCR_MAX_SIDE = 2400;
+  const OCR_TIMEOUT_MS = 120000;
+  const OCR_EARLY_STOP_CONFIDENCE = 85;
+
+  function ocrLogger(prefix) {
+    return (m) => {
+      if (!m || typeof m.progress !== "number") return;
+      const st = m.status || "";
+      const label = st.includes("traineddata")
+        ? "Downloading language data"
+        : st.includes("recognizing")
+          ? "Reading text"
+          : "Starting OCR";
+      setOcrProgress(`${label}${prefix} ${Math.round(m.progress * 100)}%`);
+    };
+  }
+
+  function drawScaledToCanvas(source, w, h) {
+    const canvas = canvasRef.current;
+    const scale = Math.min(1, OCR_MAX_SIDE / Math.max(w, h));
+    canvas.width = Math.round(w * scale);
+    canvas.height = Math.round(h * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+  }
+
   async function recognizeCanvas() {
     const mapped = TESSERACT_LANG_MAP[srcLang];
     if (mapped) {
-      return window.Tesseract.recognize(canvasRef.current, mapped);
+      return window.Tesseract.recognize(canvasRef.current, mapped, { logger: ocrLogger("") });
     }
-    const results = await Promise.all(
-      TESSERACT_AUTO_GROUPS.map((langs) => window.Tesseract.recognize(canvasRef.current, langs)),
-    );
-    return results.reduce((best, r) => (r.data.confidence > best.data.confidence ? r : best));
+    let best = null;
+    for (let i = 0; i < TESSERACT_AUTO_GROUPS.length; i++) {
+      const prefix = ` (${i + 1}/${TESSERACT_AUTO_GROUPS.length})`;
+      const r = await window.Tesseract.recognize(canvasRef.current, TESSERACT_AUTO_GROUPS[i], {
+        logger: ocrLogger(prefix),
+      });
+      if (!best || r.data.confidence > best.data.confidence) best = r;
+      if (r.data.confidence >= OCR_EARLY_STOP_CONFIDENCE && r.data.text.trim()) break;
+    }
+    return best;
   }
 
   // Shared by both live-camera capture and photo upload: runs Tesseract + translate on
@@ -172,9 +210,23 @@ export default function CameraOCR() {
     setDetectedLangName("");
 
     try {
+      setOcrProgress("Starting OCR…");
+      let ocrTimer;
+      const ocrTimeout = new Promise((_, reject) => {
+        ocrTimer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                "Reading the text took too long. Try a closer, well-lit photo of just the text, or choose the source language instead of Auto-Detect.",
+              ),
+            ),
+          OCR_TIMEOUT_MS,
+        );
+      });
       const {
         data: { text },
-      } = await recognizeCanvas();
+      } = await Promise.race([recognizeCanvas(), ocrTimeout]).finally(() => clearTimeout(ocrTimer));
+      setOcrProgress("Translating…");
       const cleanedText = text.trim().replace(/\n{3,}/g, "\n\n");
       if (!cleanedText) {
         showToast("No text detected");
@@ -190,6 +242,7 @@ export default function CameraOCR() {
       setOcrError(e.message);
     } finally {
       setBusy(false);
+      setOcrProgress("");
     }
   }
 
@@ -201,9 +254,7 @@ export default function CameraOCR() {
     const canvas = canvasRef.current;
     if (!video || !canvas || !streamRef.current) return;
 
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    canvas.getContext("2d").drawImage(video, 0, 0);
+    drawScaledToCanvas(video, video.videoWidth, video.videoHeight);
 
     await runOcrOnCanvas();
   }
@@ -226,9 +277,7 @@ export default function CameraOCR() {
       return;
     }
 
-    canvas.width = bitmap.width;
-    canvas.height = bitmap.height;
-    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    drawScaledToCanvas(bitmap, bitmap.width, bitmap.height);
     bitmap.close?.();
 
     await runOcrOnCanvas();
@@ -376,7 +425,9 @@ export default function CameraOCR() {
           {detectedLangName && <span className="ocr-detected-lang">{detectedLangName}</span>}
         </div>
         <div className="ocr-result-body">
-          {ocrError ? (
+          {busy && ocrProgress ? (
+            <span style={{ opacity: 0.8 }}>{ocrProgress}</span>
+          ) : ocrError ? (
             <span className="result-error">Error: {ocrError}</span>
           ) : ocrText ? (
             ocrText
