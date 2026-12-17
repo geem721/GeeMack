@@ -3,6 +3,7 @@ import "./App.css";
 import "./shared.css";
 import { ToastProvider } from "./components/Toast.jsx";
 import AuthGate from "./components/AuthGate.jsx";
+import PlanGate from "./components/PlanGate.jsx";
 import { SettingsProvider } from "./hooks/useSettings.jsx";
 import Translate from "./tabs/Translate.jsx";
 import CameraOCR from "./tabs/CameraOCR.jsx";
@@ -88,6 +89,7 @@ export default function App() {
       <SettingsProvider>
       <AuthGate featureName="TalkBridge">
         {(user, signOutUser) => (
+          <PlanGate user={user} signOutUser={signOutUser}>
           <div className="app-shell">
             <header className="app-header">
               <span className="app-title">TalkBridge</span>
@@ -134,6 +136,7 @@ export default function App() {
               </Suspense>
             </main>
           </div>
+            </PlanGate>
         )}
       </AuthGate>
       </SettingsProvider>

@@ -21,7 +21,8 @@ const lower = (k) => (k === "domesticMin" ? "US & Canada phone minutes" : LABELS
 const ORDER = ["translations", "docPages", "videoMin", "domesticMin", "intlMin"];
 const money = (n) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-export default function BillingSection() {
+export default function BillingSection({ variant } = {}) {
+  const gate = variant === "gate"; // PlanGate: plan picker only, no title/usage
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -69,7 +70,7 @@ export default function BillingSection() {
   if (!status) {
     return (
       <div className="quick-settings">
-        <div className="settings-title">Plan &amp; Billing</div>
+        {!gate && <div className="settings-title">Plan &amp; Billing</div>}
         {error ? <div className="bill-error">{error}</div> : <div className="bill-muted">Loading…</div>}
       </div>
     );
@@ -84,12 +85,14 @@ export default function BillingSection() {
   const showTopups = status.billingEnabled && (status.plan || !status.requirePlan);
 
   return (
-    <div className="quick-settings bill">
-      <div className="settings-title">Plan &amp; Billing</div>
+    <div className={"quick-settings bill" + (gate ? " bill-gate" : "")}>
+      {!gate && <div className="settings-title">Plan &amp; Billing</div>}
       {notice && <div className="bill-notice">{notice}</div>}
       {error && <div className="bill-error">{error}</div>}
 
-      <div className="bill-current">
+      {!gate && (
+        <>
+        <div className="bill-current">
         <span>Current plan:</span> <strong>{planLabel}</strong>
         {status.exempt && <span className="bill-tag">Owner account, no limits</span>}
       </div>
@@ -115,6 +118,8 @@ export default function BillingSection() {
         })}
         <div className="bill-muted bill-small">Allowances reset at the start of each month.</div>
       </div>
+        </>
+      )}
 
       {!status.billingEnabled ? (
         <div className="bill-muted">Billing isn't available yet.</div>
@@ -127,7 +132,7 @@ export default function BillingSection() {
         </>
       ) : (
         <>
-          <div className="bill-subtitle">Choose a plan</div>
+          {!gate && <div className="bill-subtitle">Choose a plan</div>}
           <div className="bill-toggle">
             <button className={billingInterval === "month" ? "active" : ""} onClick={() => setBillingInterval("month")}>Monthly</button>
             <button className={billingInterval === "year" ? "active" : ""} onClick={() => setBillingInterval("year")}>

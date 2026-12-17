@@ -1,0 +1,13 @@
+/* Launch plan gate (PlanGate.jsx). Uses App.css theme variables, so light/dark both work. */
+.plangate { min-height: 100vh; background: var(--bg); color: var(--text); }
+.plangate-header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.plangate-email { margin-left: auto; font-size: 14px; opacity: 0.8; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plangate-body { max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; }
+.plangate-body h1 { font-size: 1.6rem; text-align: center; margin: 0 0 8px; }
+.plangate-lead { text-align: center; color: var(--muted); max-width: 640px; margin: 0 auto 24px; }
+.plangate-note { max-width: 640px; margin: 0 auto 20px; padding: 10px 14px; border: 1px solid var(--accent); border-radius: var(--radius); font-size: 14px; text-align: center; }
+.plangate-links { text-align: center; color: var(--muted); font-size: 13px; margin-top: 20px; }
+.plangate-links a { color: var(--accent); text-decoration: none; }
+.plangate-links a:hover { text-decoration: underline; }
+.plangate-loading { padding: 48px 20px; text-align: center; color: var(--muted); }
+.bill-gate { margin: 0 auto; }
