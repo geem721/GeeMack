@@ -11,7 +11,7 @@ import Documents from "./tabs/Documents.jsx";
 import History from "./tabs/History.jsx";
 import Settings from "./tabs/Settings.jsx";
 import Phone from "./tabs/Phone.jsx";
-import { ROOMS } from "./rooms.js";
+import { findRoomCode } from "./rooms.js";
 
 // Group Chat and Video Call are lazy-loaded — both pull in Firebase, and Video Call
 // additionally pulls in livekit-client, together large enough to push the main bundle
@@ -50,16 +50,16 @@ const TABS = [
 function initialRouteFromUrl() {
   const params = new URLSearchParams(window.location.search);
   // Meeting links (?tab=meetings&meeting=<id>) are a separate case from the room-based
-  // ones below — meeting IDs are dynamic (server-generated), not from the fixed ROOMS
-  // list, so they can't be validated against it the way room= is.
+  // ones below — they carry a meeting code, not a private call or chat code.
   const meeting = params.get("meeting");
   if (meeting && params.get("tab") === "meetings") {
     return { tab: "meetings", room: null, meeting };
   }
-  const room = params.get("room");
-  if (!room || !ROOMS.includes(room)) return { tab: null, room: null, meeting: null };
-  const tab = params.get("tab") === "videocall" ? "videocall" : "groupchat";
-  return { tab, room, meeting: null };
+  const videoRoom = findRoomCode("video", params.get("room"));
+  if (videoRoom) return { tab: "videocall", room: videoRoom, meeting: null };
+  const chatRoom = findRoomCode("chat", params.get("room"));
+  if (chatRoom) return { tab: "groupchat", room: chatRoom, meeting: null };
+  return { tab: null, room: null, meeting: null };
 }
 
 function getInitialTheme() {

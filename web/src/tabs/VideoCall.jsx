@@ -1,20 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { Room, RoomEvent, createLocalVideoTrack, createLocalAudioTrack } from "livekit-client";
+import { Room, RoomEvent, DisconnectReason, createLocalVideoTrack, createLocalAudioTrack } from "livekit-client";
 import { ref, push, onValue, off, query, limitToLast, serverTimestamp, set } from "firebase/database";
 import { auth, db } from "../firebase.js";
 import { callTranslate } from "../api/translate.js";
 import { useToast } from "../components/Toast.jsx";
 import { useAuth } from "../hooks/useAuth.js";
 import { LANGUAGES } from "../languages.js";
-import { ROOMS } from "../rooms.js";
+import { createPrivateRoom, findRoomCode, inviteUrl } from "../rooms.js";
 import "./VideoCall.css";
 // Phase 5 of MIGRATION_PLAN.md. Its own top-level tab (not nested inside Group Chat) per
 // the 2026-08-16 decision — public/index.html buried the "Start Video Call" button
 // inside the Group Chat panel, and reused whichever room Group Chat happened to be
-// showing. Now that Video Call is a sibling tab, it needs its own room concept; reusing
-// the same fixed ROOMS list (rooms.js) as Group Chat keeps a consistent mental model
-// ("join a room to chat or call in it") and means the Firebase paths
-// (`chats/{room}/captions`) still line up if the two features are ever cross-linked.
+// showing. Each call now has its own private code (rooms.js), created by the server, so
+// only people who were given the link or code can join. The code is also the Firebase key
+// (`chats/{room}/captions`).
 //
 // Call recording (added Sept 6 session, last of the three call types after Phone and
 // Group Chat): a canvas compositor draws every visible video tile onto a canvas each
@@ -50,9 +49,8 @@ export default function VideoCall({ initialRoom }) {
 }
 function VideoCallPanel({ user, onSignOut, initialRoom }) {
   const { showToast } = useToast();
-  const [room, setRoom] = useState(
-    initialRoom && ROOMS.includes(initialRoom) ? initialRoom : "general",
-  );
+  const [room, setRoom] = useState(() => findRoomCode("video", initialRoom)); // "" = no call chosen yet
+  const [codeInput, setCodeInput] = useState("");
   const [callActive, setCallActive] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [speakLang, setSpeakLang] = useState("en");
@@ -510,8 +508,8 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       if (rec.recordingId) {
         await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST" });
       }
-      await set(ref(db, `chats/${room}/recording`), { active: false });
-      setLastRecordingRoom(room);
+      await set(ref(db, `chats/${roomRef.current}/recording`), { active: false });
+      setLastRecordingRoom(roomRef.current);
       showToast("Recording saved");
     } catch (e) {
       console.error("[recording] stop failed:", e);
@@ -529,17 +527,22 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
     setIsRecordingMine(false);
     setRecordingBusy(false);
   }
-  async function joinCall() {
+  // Pass a code to join that call, or null to create a new private call first.
+  async function joinCall(code) {
     setConnecting(true);
     try {
+      const roomId = code || (await createPrivateRoom("video"));
       const idToken = await auth.currentUser.getIdToken();
       const res = await fetch("/api/livekit-token", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
-        body: JSON.stringify({ roomName: room, participantName: user.email }),
+        body: JSON.stringify({ roomName: roomId }),
       });
       const { token, url, error } = await res.json();
       if (error || !token) throw new Error(error || "No token returned");
+      setRoom(roomId);
+      roomRef.current = roomId;
+      setCodeInput("");
       const livekitRoom = new Room({ adaptiveStream: true, dynacast: true });
       livekitRoomRef.current = livekitRoom;
       livekitRoom.on(RoomEvent.TrackSubscribed, (track, _pub, participant) => {
@@ -556,6 +559,13 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       });
       livekitRoom.on(RoomEvent.ParticipantDisconnected, (participant) => {
         removeTile(participant.identity);
+      });
+      // One sign-in can only be in a call once. Without this, the first device was left on a
+      // dark screen when the same account joined from a second one.
+      livekitRoom.on(RoomEvent.Disconnected, (reason) => {
+        if (reason !== DisconnectReason.DUPLICATE_IDENTITY) return;
+        showToast("This account joined the call on another device, so it was disconnected here.", 6000);
+        leaveCall();
       });
       await livekitRoom.connect(url, token);
       livekitRoom.remoteParticipants.forEach((p) => showConnecting(p.identity)); // tiles for people already here
@@ -578,7 +588,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       setCallActive(true);
       showToast("Video call started!");
       startCaptionStream();
-      listenToCaptions(room);
+      listenToCaptions(roomId);
       // Monthly video-minute usage heartbeat -- pings the server every 30s while the
       // call is active so usage is tracked server-side (not trusted from the client).
       // If the monthly cap is hit mid-call, the server tells us on the next ping and
@@ -589,7 +599,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
           const hbRes = await fetch("/api/videocall/heartbeat", {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${hbToken}` },
-            body: JSON.stringify({ room }),
+            body: JSON.stringify({ room: roomId }),
           });
           const hbData = await hbRes.json();
           if (!hbData.ok) {
@@ -632,36 +642,38 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       await leaveCall();
       showToast("Left video call");
     } else {
-      await joinCall();
+      await joinCall(room || null);
     }
   }
-  function switchRoom(r) {
-    if (callActive) {
-      showToast("Leave the current call before switching rooms", 3000);
+  function joinByCode(e) {
+    e.preventDefault();
+    const code = findRoomCode("video", codeInput);
+    if (!code) {
+      showToast("That isn't a video call code. It should look like v-abcd-efgh-jkmn.", 4000);
       return;
     }
-    setRoom(r);
+    joinCall(code);
+  }
+  function clearCall() {
+    setRoom("");
     setInviteOpen(false);
   }
   function copyInviteLink() {
-    const link = `${window.location.origin}${window.location.pathname}?tab=videocall&room=${room}`;
     navigator.clipboard
-      .writeText(link)
-      .then(() => showToast("Invite link copied! Send it to anyone.", 3000));
+      .writeText(`Join my TalkBridge video call now: ${inviteUrl("video", room)}`)
+      .then(() => showToast("Invite copied! Paste it into a text or email.", 3000))
+      .catch(() => showToast("Could not copy. Select the link and copy it yourself.", 4000));
   }
   return (
     <div className="vc-tab">
       <div className="vc-toprow">
         <div className="vc-room-picker">
-          {ROOMS.map((r) => (
-            <button
-              key={r}
-              className={"gc-room-btn" + (r === room ? " active" : "")}
-              onClick={() => switchRoom(r)}
-            >
-              #{r}
+          <span className="gc-room-btn active">🔒 {room || "Private video call"}</span>
+          {room && !callActive && !connecting && (
+            <button className="gc-room-btn" onClick={clearCall}>
+              ✕ Different call
             </button>
-          ))}
+          )}
         </div>
         <div className="gc-account">
           <span className="gc-account-email" title={user.email}>
@@ -688,9 +700,11 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
                   : "🔴 Record"}
           </button>
         )}
-        <button className="gc-pill gc-pill-accent" onClick={() => setInviteOpen(true)}>
-          ✉️ Invite
-        </button>
+        {room && (
+          <button className="gc-pill gc-pill-accent" onClick={() => setInviteOpen(true)}>
+            ✉️ Invite
+          </button>
+        )}
       </div>
       {callActive && recordingBanner && (
         <div className="vc-recording-banner">🔴 This call is being recorded by {recordingBanner.startedBy}</div>
@@ -727,9 +741,23 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
         ) : callActive ? (
           "🔴 End Video Call"
         ) : (
-          `📹 Start Video Call in #${room}`
+          room ? "📹 Join Video Call" : "📹 Start a Private Video Call"
         )}
       </button>
+      {!callActive && !room && (
+        <form className="gc-invite-row" onSubmit={joinByCode} style={{ margin: "10px 0" }}>
+          <input
+            className="gc-invite-input"
+            value={codeInput}
+            onChange={(e) => setCodeInput(e.target.value)}
+            placeholder="Have a code or link? Paste it here"
+            aria-label="Video call code or link"
+          />
+          <button className="btn btn-primary" style={{ flex: "none" }} type="submit" disabled={connecting || !codeInput.trim()}>
+            Join
+          </button>
+        </form>
+      )}
       {/* Always mounted (visibility toggled via CSS, not conditional rendering) so
           gridRef.current is already populated by the time joinCall() attaches the local
           track. It used to be `{callActive && <div ... />}`, which meant the grid div
@@ -753,7 +781,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       )}
       <div className="vc-grid" ref={gridRef} style={{ display: callActive ? "flex" : "none" }} />
       {!callActive && (
-        <div className="vc-empty">Join a call to see video tiles and live translated captions here.</div>
+        <div className="vc-empty">Start a private call, then tap Invite to share the link. Video and live translated captions appear here.</div>
       )}
       {!callActive && lastRecordingRoom === room && (
         <button
@@ -771,13 +799,15 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
           onClick={(e) => e.target === e.currentTarget && setInviteOpen(false)}
         >
           <div className="gc-invite-box">
-            <div className="gc-invite-title">Invite to #{room} video call</div>
-            <div className="gc-invite-sub">Share this link — anyone with it can join the call</div>
+            <div className="gc-invite-title">Invite to this video call</div>
+            <div className="gc-invite-sub">
+              Only people with this link or the code {room} can join, and they need to sign in to TalkBridge.
+            </div>
             <div className="gc-invite-row">
               <input
                 readOnly
                 className="gc-invite-input"
-                value={`${window.location.origin}${window.location.pathname}?tab=videocall&room=${room}`}
+                value={inviteUrl("video", room)}
               />
               <button className="btn btn-primary" style={{ flex: "none" }} onClick={copyInviteLink}>
                 Copy

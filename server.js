@@ -814,13 +814,74 @@ async function incrementMonthlyVideoUsageSec(uid, seconds) {
   }
 }
 
-app.post('/api/livekit-token', async (req, res) => {
-  const { roomName, participantName } = req.body;
-  if (!roomName || !participantName) {
-    return res.status(400).json({ error: 'roomName and participantName are required' });
-  }
+// --- Private rooms (Video Call + Group Chat) ---
+// Every call and chat gets its own unguessable code. "v-" = video call, "g-" = group chat.
+// Only the kind and creation time are stored, so there is no personal data to clean up.
+const PRIVATE_ROOM_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+const PRIVATE_ROOM_RE = /^[vg]-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/;
+const LEGACY_SHARED_ROOMS = new Set(['general', 'support', 'travel', 'business', 'casual']);
+function secureIndex(n) {
+  return globalThis.crypto.getRandomValues(new Uint32Array(1))[0] % n;
+}
+function generatePrivateRoomId(kind) {
+  const part = () => Array.from({ length: 4 }, () =>
+    PRIVATE_ROOM_ALPHABET[secureIndex(PRIVATE_ROOM_ALPHABET.length)]
+  ).join('');
+  return `${kind === 'video' ? 'v' : 'g'}-${part()}-${part()}-${part()}`;
+}
+async function getPrivateRoom(roomId) {
+  if (typeof roomId !== 'string' || !PRIVATE_ROOM_RE.test(roomId)) return null;
+  const r = await fetch(`${FIREBASE_DB_URL}/privateRooms/${roomId}.json?auth=${FIREBASE_DB_SECRET}`);
+  const val = await r.json();
+  if (!r.ok) throw new Error('Could not check that code. Please try again.');
+  return val;
+}
+app.post('/api/private-rooms', async (req, res) => {
   const uid = await verifyFirebaseToken(req);
-  if (!uid) return res.status(401).json({ error: 'Sign in required for Video Call.' });
+  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
+  const kind = (req.body || {}).kind;
+  if (kind !== 'video' && kind !== 'chat') return res.status(400).json({ error: 'Invalid room type' });
+  try {
+    const id = generatePrivateRoomId(kind);
+    const r = await fetch(`${FIREBASE_DB_URL}/privateRooms/${id}.json?auth=${FIREBASE_DB_SECRET}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, createdAt: Date.now() }),
+    });
+    if (!r.ok) throw new Error(`Firebase write failed (${r.status})`);
+    return res.json({ id });
+  } catch (err) {
+    console.error('[private-rooms] create failed:', err.message);
+    return res.status(500).json({ error: 'Could not create a private room. Please try again.' });
+  }
+});
+app.get('/api/private-rooms/:id', async (req, res) => {
+  const uid = await verifyFirebaseToken(req);
+  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
+  try {
+    const room = await getPrivateRoom(req.params.id);
+    if (!room) return res.status(404).json({ error: 'That code was not found. Check it and try again.' });
+    return res.json({ id: req.params.id, kind: room.kind });
+  } catch (err) {
+    console.error('[private-rooms] lookup failed:', err.message);
+    return res.status(500).json({ error: 'Could not check that code. Please try again.' });
+  }
+});
+
+app.post('/api/livekit-token', async (req, res) => {
+  const { roomName } = req.body || {};
+  // Identity comes from the verified sign-in, never from the request body.
+  const { uid, email, approved } = await verifyFirebaseTokenDetailed(req);
+  if (!uid || !approved || !email) return res.status(401).json({ error: 'Sign in required for Video Call.' });
+  try {
+    const privateRoom = await getPrivateRoom(roomName);
+    if (!privateRoom || privateRoom.kind !== 'video') {
+      return res.status(404).json({ error: 'That call was not found. Refresh TalkBridge, then check the code or start a new call.' });
+    }
+  } catch (err) {
+    console.error('[private-rooms] lookup failed:', err.message);
+    return res.status(500).json({ error: 'Could not check that call. Please try again.' });
+  }
   const videoUsageSec = await getMonthlyVideoUsageSec(uid);
   const videoAllow = await getAllowances(uid);
   if (videoUsageSec >= videoAllow.videoMin * 60 && !isOwnerExempt(req)) {
@@ -831,7 +892,7 @@ app.post('/api/livekit-token', async (req, res) => {
     const at = new AccessToken(
       process.env.LIVEKIT_API_KEY,
       process.env.LIVEKIT_API_SECRET,
-      { identity: participantName }
+      { identity: email }
     );
     at.addGrant({ roomJoin: true, room: roomName, canPublish: true, canSubscribe: true });
     const token = await at.toJwt();
@@ -860,7 +921,7 @@ const roomService = new RoomServiceClient(
 const MEETING_ID_ALPHABET = 'abcdefghjkmnpqrstuvwxyz';
 function generateMeetingId() {
   const part = (n) => Array.from({ length: n }, () =>
-    MEETING_ID_ALPHABET[Math.floor(Math.random() * MEETING_ID_ALPHABET.length)]
+    MEETING_ID_ALPHABET[secureIndex(MEETING_ID_ALPHABET.length)]
   ).join('');
   return `${part(3)}-${part(4)}-${part(3)}`;
 }
@@ -1565,6 +1626,8 @@ app.post('/api/videocall/recording/:id/stop', (req, res) => {
 });
 app.get('/api/videocall/recording/:room', (req, res) => {
   const room = req.params.room;
+  // Recordings from the old shared rooms are no longer downloadable by room name.
+  if (LEGACY_SHARED_ROOMS.has(room)) return res.status(404).json({ error: 'No recording found for this room' });
   if (!/^[a-zA-Z0-9_-]+$/.test(room)) {
     return res.status(400).json({ error: 'Invalid room id' });
   }

@@ -16,27 +16,46 @@ import { callTranslate } from "../api/translate.js";
 import { useToast } from "../components/Toast.jsx";
 import { useAuth } from "../hooks/useAuth.js";
 import { LANGUAGES } from "../languages.js";
-import { ROOMS } from "../rooms.js";
+import { checkPrivateRoom, createPrivateRoom, findRoomCode, inviteUrl } from "../rooms.js";
 import "./GroupChat.css";
 // Phase 4 of MIGRATION_PLAN.md. Feature-parity target: public/index.html's Group Chat
 // panel (Firebase Realtime Database rooms, presence, invite links, per-message live
-// translation). Room list (rooms.js) is shared with Video Call (Phase 5), which also
-// uses the room concept for its own invite links and Firebase captions path.
+// translation). Each chat has its own private code (rooms.js), created by the server.
+// Recent chats are remembered in this browser only, per account.
 //
 // Transcript export (added this session): unlike Phone's recording (opt-in, mixed audio
 // captured server-side per call), Group Chat's "recording" is already sitting in Firebase
 // as the message history — so this is just a client-side export button. Pulls the FULL
 // room history with a one-time get() (not the limitToLast(50) the live feed uses), formats
 // it as a plain-text log, and triggers a browser download. No server changes needed.
+function recentsKey(uid) {
+  return `talkbridge-recent-chats-${uid}`;
+}
+function loadRecents(uid) {
+  try {
+    const list = JSON.parse(localStorage.getItem(recentsKey(uid)) || "[]");
+    return Array.isArray(list) ? list.filter((r) => findRoomCode("chat", r) === r).slice(0, 8) : [];
+  } catch {
+    return [];
+  }
+}
+function saveRecents(uid, list) {
+  try {
+    localStorage.setItem(recentsKey(uid), JSON.stringify(list));
+  } catch {
+    // storage blocked or full: the chat still works, it just won't be listed next time
+  }
+}
 export default function GroupChat({ initialRoom }) {
   const { user, signOutUser } = useAuth();
   return <GroupChatPanel user={user} onSignOut={signOutUser} initialRoom={initialRoom} />;
 }
 function GroupChatPanel({ user, onSignOut, initialRoom }) {
   const { showToast } = useToast();
-  const [room, setRoom] = useState(
-    initialRoom && ROOMS.includes(initialRoom) ? initialRoom : "general",
-  );
+  const [room, setRoom] = useState(""); // "" = no chat open
+  const [recents, setRecents] = useState(() => loadRecents(user.uid));
+  const [codeInput, setCodeInput] = useState("");
+  const [opening, setOpening] = useState(false);
   const [messages, setMessages] = useState(null); // null = loading, [] = empty room
   const [translations, setTranslations] = useState({}); // { [msgId]: { [tgtLang]: text } }
   const [presence, setPresence] = useState([]); // [{ email, online }]
@@ -54,6 +73,8 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
     setMessages(null);
     setTranslations({});
     pendingTranslations.current.clear();
+    setPresence([]);
+    if (!room) return;
     const msgsRef = ref(db, `chats/${room}/messages`);
     const msgsQuery = query(msgsRef, limitToLast(50));
     const handleMessages = (snapshot) => {
@@ -85,6 +106,7 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
       off(msgsQuery, "value", handleMessages);
       off(presenceRef, "value", handlePresence);
       disconnectHandle.cancel().catch(() => {});
+      set(myPresenceRef, { email: user.email, online: false, lastSeen: serverTimestamp() }).catch(() => {});
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room, user.uid]);
@@ -119,11 +141,41 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
         .finally(() => pendingTranslations.current.delete(pendingKey));
     }
   }, [messages, tgtLang, user.uid, translations]);
-  const switchRoom = useCallback((r) => {
+  const showRoom = useCallback((r) => {
     setRoom(r);
     setInviteOpen(false);
     setPresenceOpen(false);
+    setCodeInput("");
+    if (!r) return;
+    const next = [r, ...loadRecents(user.uid).filter((x) => x !== r)].slice(0, 8);
+    saveRecents(user.uid, next);
+    setRecents(next);
+  }, [user.uid]);
+  // Opens an existing chat (code given) or creates a new private one (no code).
+  const openRoom = useCallback(async (code) => {
+    setOpening(true);
+    try {
+      showRoom(code ? await checkPrivateRoom(code) : await createPrivateRoom("chat"));
+    } catch (e) {
+      showToast("Could not open the chat: " + e.message, 4000);
+    }
+    setOpening(false);
+  }, [showRoom, showToast]);
+  // Arriving from an invite link.
+  useEffect(() => {
+    const code = findRoomCode("chat", initialRoom);
+    if (code) openRoom(code);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  function joinByCode(e) {
+    e.preventDefault();
+    const code = findRoomCode("chat", codeInput);
+    if (!code) {
+      showToast("That isn't a group chat code. It should look like g-abcd-efgh-jkmn.", 4000);
+      return;
+    }
+    openRoom(code);
+  }
   async function sendMessage(e) {
     e.preventDefault();
     const text = input.trim();
@@ -146,10 +198,10 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
     setSending(false);
   }
   function copyInviteLink() {
-    const link = `${window.location.origin}${window.location.pathname}?room=${room}`;
     navigator.clipboard
-      .writeText(link)
-      .then(() => showToast("Invite link copied! Send it to anyone.", 3000));
+      .writeText(`Join my private TalkBridge chat: ${inviteUrl("chat", room)}`)
+      .then(() => showToast("Invite copied! Paste it into a text or email.", 3000))
+      .catch(() => showToast("Could not copy. Select the link and copy it yourself.", 4000));
   }
   // Pulls the FULL message history for the room (not the capped 50 in the live feed),
   // formats it as a plain-text log, and triggers a browser download. One-time read — no
@@ -169,11 +221,11 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
       const lines = list.map((msg) => {
         const ts = msg.timestamp ? new Date(msg.timestamp).toLocaleString() : "";
         if (msg.type === "join") {
-          return `[${ts}] -- ${msg.email || "Someone"} joined #${room} --`;
+          return `[${ts}] -- ${msg.email || "Someone"} joined --`;
         }
         return `[${ts}] ${msg.email || "Anonymous"}: ${msg.text || ""}`;
       });
-      const header = `Transcript for #${room}\nExported ${new Date().toLocaleString()}\n${"=".repeat(40)}\n\n`;
+      const header = `Transcript for private chat ${room}\nExported ${new Date().toLocaleString()}\n${"=".repeat(40)}\n\n`;
       const text = header + lines.join("\n") + "\n";
       const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -194,13 +246,17 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
     <div className="gc-tab">
       <div className="gc-toprow">
         <div className="gc-room-picker">
-          {ROOMS.map((r) => (
+          <button className="gc-room-btn" onClick={() => openRoom()} disabled={opening}>
+            {opening ? "Opening…" : "➕ New private chat"}
+          </button>
+          {recents.map((r) => (
             <button
               key={r}
               className={"gc-room-btn" + (r === room ? " active" : "")}
-              onClick={() => switchRoom(r)}
+              onClick={() => r !== room && openRoom(r)}
+              disabled={opening}
             >
-              #{r}
+              🔒 {r}
             </button>
           ))}
         </div>
@@ -213,6 +269,24 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
           </button>
         </div>
       </div>
+      <form className="gc-invite-row" onSubmit={joinByCode} style={{ margin: "10px 0" }}>
+        <input
+          className="gc-invite-input"
+          value={codeInput}
+          onChange={(e) => setCodeInput(e.target.value)}
+          placeholder="Have a code or link? Paste it here"
+          aria-label="Group chat code or link"
+        />
+        <button className="btn btn-primary" style={{ flex: "none" }} type="submit" disabled={opening || !codeInput.trim()}>
+          Join
+        </button>
+      </form>
+      {!room && (
+        <div className="gc-feed-status">
+          Start a private chat, then tap Invite to share the link. Only people with the link or code can read it.
+        </div>
+      )}
+      {room && (<>
       <div className="gc-actionrow">
         <div className="gc-presence-wrap">
           <button className="gc-pill gc-pill-online" onClick={() => setPresenceOpen((v) => !v)}>
@@ -265,7 +339,7 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
           messages.map((msg) =>
             msg.type === "join" ? (
               <div key={msg.id} className="gc-system-msg">
-                🟢 {msg.email || "Someone"} joined #{room}
+                🟢 {msg.email || "Someone"} joined
               </div>
             ) : (
               <ChatBubble
@@ -283,22 +357,25 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
           className="gc-input"
           value={input}
           onChange={(e) => setInput(e.target.value)}
-          placeholder={`Message #${room}…`}
+          placeholder="Message this chat…"
         />
         <button className="btn btn-primary" type="submit" disabled={sending || !input.trim()}>
           {sending ? <span className="spinner" /> : "Send"}
         </button>
       </form>
+      </>)}
       {inviteOpen && (
         <div className="gc-invite-backdrop" onClick={(e) => e.target === e.currentTarget && setInviteOpen(false)}>
           <div className="gc-invite-box">
-            <div className="gc-invite-title">Invite to #{room}</div>
-            <div className="gc-invite-sub">Share this link — anyone with it can join the room</div>
+            <div className="gc-invite-title">Invite to this chat</div>
+            <div className="gc-invite-sub">
+              Only people with this link or the code {room} can join, and they need to sign in to TalkBridge.
+            </div>
             <div className="gc-invite-row">
               <input
                 readOnly
                 className="gc-invite-input"
-                value={`${window.location.origin}${window.location.pathname}?room=${room}`}
+                value={inviteUrl("chat", room)}
               />
               <button className="btn btn-primary" style={{ flex: "none" }} onClick={copyInviteLink}>
                 Copy
