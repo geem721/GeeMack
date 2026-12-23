@@ -3,6 +3,7 @@ import { Room, RoomEvent, DisconnectReason, createLocalVideoTrack, createLocalAu
 import { ref, push, onValue, off, query, limitToLast, serverTimestamp, set } from "firebase/database";
 import { auth, db } from "../firebase.js";
 import { callTranslate } from "../api/translate.js";
+import { downloadRecording, signedInHeaders } from "../api/recordings.js";
 import { useToast } from "../components/Toast.jsx";
 import { useAuth } from "../hooks/useAuth.js";
 import { LANGUAGES } from "../languages.js";
@@ -394,7 +395,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
     try {
       const res = await fetch("/api/videocall/recording/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await signedInHeaders(),
         body: JSON.stringify({ room }),
       });
       const { recordingId, error } = await res.json();
@@ -458,13 +459,18 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       let uploadQueue = Promise.resolve();
       mediaRecorder.ondataavailable = (e) => {
         if (e.data.size === 0) return;
-        uploadQueue = uploadQueue.then(() =>
-          fetch(`/api/videocall/recording/${recordingId}/chunk`, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: e.data,
-          }).catch((err) => console.error("[recording] chunk upload failed:", err)),
-        );
+        uploadQueue = uploadQueue.then(async () => {
+          try {
+            const up = await fetch(`/api/videocall/recording/${recordingId}/chunk`, {
+              method: "POST",
+              headers: await signedInHeaders("application/octet-stream"),
+              body: e.data,
+            });
+            if (!up.ok) console.error("[recording] chunk upload refused:", up.status);
+          } catch (err) {
+            console.error("[recording] chunk upload failed:", err);
+          }
+        });
       };
       mediaRecorder.start(5000); // emit + upload a chunk every 5s
       const recRef = ref(db, `chats/${room}/recording`);
@@ -506,7 +512,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       if (rec.getUploadQueue) await rec.getUploadQueue();
       if (rec.audioCtx) await rec.audioCtx.close().catch(() => {});
       if (rec.recordingId) {
-        await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST" });
+        await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST", headers: await signedInHeaders() });
       }
       await set(ref(db, `chats/${roomRef.current}/recording`), { active: false });
       setLastRecordingRoom(roomRef.current);
@@ -786,9 +792,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       {!callActive && lastRecordingRoom === room && (
         <button
           className="btn btn-secondary"
-          onClick={() => {
-            window.location.href = `/api/videocall/recording/${room}`;
-          }}
+          onClick={() => downloadRecording("video", room, showToast)}
         >
           🎬 Download last recording
         </button>

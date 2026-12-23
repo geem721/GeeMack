@@ -1,3 +1,4 @@
+import { downloadRecording, getRecordingLink } from "../api/recordings.js";
 import { useEffect, useRef, useState } from "react";
 import { useToast } from "../components/Toast.jsx";
 import Modal from "../components/Modal.jsx";
@@ -120,7 +121,7 @@ export default function Phone() {
     setCaptionText("");
     // The server mixes both legs into one file once they've both disconnected — that
     // happens right as this hangup completes, so the file is normally ready within a
-    // second or two. The download link just points at /api/call/recording/{room};
+    // second or two. The download button asks for a private link when it is tapped;
     // clicking it before the mix finishes shows the server's "still processing" message
     // rather than failing silently.
     if (recorded && room) {
@@ -138,7 +139,7 @@ export default function Phone() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Once a recorded call ends, quietly poll the download endpoint (HEAD, no body) until
+  // Once a recorded call ends, quietly ask for its private link until
   // ffmpeg has actually finished mixing the two legs — rather than showing a download
   // link that might 404 for the second or two the mix takes. Gives up after ~20s and
   // shows the link anyway (better than never showing it for an unusually long call).
@@ -154,13 +155,11 @@ export default function Phone() {
     const check = async () => {
       attempts += 1;
       try {
-        const res = await fetch(`/api/call/recording/${lastRecordingRoom}`, { method: "HEAD" });
-        if (res.ok) {
-          if (!cancelled) setRecordingReady(true);
-          return;
-        }
+        await getRecordingLink("call", lastRecordingRoom);
+        if (!cancelled) setRecordingReady(true);
+        return;
       } catch (err) {
-        // network hiccup — just retry on the next tick
+        // still processing, or a network hiccup — retry on the next tick
       }
       if (!cancelled && attempts < 20) {
         timer = setTimeout(check, 1000);
@@ -274,9 +273,11 @@ export default function Phone() {
               recordingReady ? (
                 <a
                   className="ph-recording-link"
-                  href={`/api/call/recording/${lastRecordingRoom}`}
-                  target="_blank"
-                  rel="noreferrer"
+                  href="#download-recording"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    downloadRecording("call", lastRecordingRoom, showToast);
+                  }}
                 >
                   🎙️ Download last call's recording
                 </a>

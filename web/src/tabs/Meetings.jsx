@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Room, RoomEvent, Track, createLocalVideoTrack, createLocalAudioTrack, createLocalScreenTracks } from "livekit-client";
+import { Room, RoomEvent, DisconnectReason, Track, createLocalVideoTrack, createLocalAudioTrack, createLocalScreenTracks } from "livekit-client";
 
 const REACTION_EMOJIS = ["👍", "❤️", "😂", "👏", "🎉", "😮"];
 import { ref, onValue, off, set, serverTimestamp } from "firebase/database";
 import { auth, db } from "../firebase.js";
 import { callTranslate } from "../api/translate.js";
+import { downloadRecording, signedInHeaders } from "../api/recordings.js";
 import { useToast } from "../components/Toast.jsx";
 import { useAuth } from "../hooks/useAuth.js";
 import { LANGUAGES } from "../languages.js";
@@ -493,7 +494,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     try {
       const res = await fetch("/api/videocall/recording/start", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await signedInHeaders(),
         body: JSON.stringify({ room: meetingId }),
       });
       const { recordingId, error } = await res.json();
@@ -547,13 +548,18 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
       let uploadQueue = Promise.resolve();
       mediaRecorder.ondataavailable = (e) => {
         if (e.data.size === 0) return;
-        uploadQueue = uploadQueue.then(() =>
-          fetch(`/api/videocall/recording/${recordingId}/chunk`, {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: e.data,
-          }).catch((err) => console.error("[recording] chunk upload failed:", err)),
-        );
+        uploadQueue = uploadQueue.then(async () => {
+          try {
+            const up = await fetch(`/api/videocall/recording/${recordingId}/chunk`, {
+              method: "POST",
+              headers: await signedInHeaders("application/octet-stream"),
+              body: e.data,
+            });
+            if (!up.ok) console.error("[recording] chunk upload refused:", up.status);
+          } catch (err) {
+            console.error("[recording] chunk upload failed:", err);
+          }
+        });
       };
       mediaRecorder.start(5000);
       const recRef = ref(db, `chats/${meetingId}/recording`);
@@ -564,6 +570,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
       recordingRef.current = {
         ...recordingRef.current,
         recordingId,
+        meetingId,
         audioCtx,
         rafId: recordingRef.current.rafId,
         heartbeatIntervalId,
@@ -593,10 +600,10 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
       if (rec.getUploadQueue) await rec.getUploadQueue();
       if (rec.audioCtx) await rec.audioCtx.close().catch(() => {});
       if (rec.recordingId) {
-        await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST" });
+        await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST", headers: await signedInHeaders() });
       }
-      await set(ref(db, `chats/${meetingId}/recording`), { active: false });
-      setLastRecordingMeeting(meetingId);
+      await set(ref(db, `chats/${rec.meetingId}/recording`), { active: false });
+      setLastRecordingMeeting(rec.meetingId);
       showToast("Recording saved");
     } catch (e) {
       console.error("[recording] stop failed:", e);
@@ -686,7 +693,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
       const res = await fetch(`/api/meetings/${id}/token`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
-        body: JSON.stringify({ participantName: user.email }),
+        body: JSON.stringify({}),
       });
       const { token, url, isHost: serverIsHost, error } = await res.json();
       if (error || !token) throw new Error(error || "No token returned");
@@ -742,9 +749,16 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
           console.error("[reaction] bad data payload:", err);
         }
       });
-      livekitRoom.on(RoomEvent.Disconnected, () => {
+      livekitRoom.on(RoomEvent.Disconnected, (reason) => {
         if (!selfInitiatedDisconnectRef.current) {
-          showToast("This meeting has ended", 4000);
+          showToast(
+            reason === DisconnectReason.DUPLICATE_IDENTITY
+              ? "This account joined the meeting on another device, so it was disconnected here."
+              : "This meeting has ended",
+            5000,
+          );
+          // Stop the minute counter, captions and any recording too, not just the video.
+          leaveCall().finally(() => { selfInitiatedDisconnectRef.current = false; });
         }
         selfInitiatedDisconnectRef.current = false;
         if (screenTrackRef.current) {
@@ -968,6 +982,15 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
             <button className="gc-icon-btn" onClick={onSignOut}>Sign out</button>
           </div>
         </div>
+        {lastRecordingMeeting && (
+          <button
+            className="btn btn-secondary"
+            style={{ marginBottom: 12 }}
+            onClick={() => downloadRecording("video", lastRecordingMeeting, showToast)}
+          >
+            🎬 Download recording of {lastRecordingMeeting}
+          </button>
+        )}
         <div className="mt-landing-body">
           <div className="mt-landing-card">
             <div className="mt-landing-card-title">Start a new meeting</div>
@@ -1331,7 +1354,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
           )}
         </div>
         {lastRecordingMeeting === meetingId && (
-          <button className="btn btn-secondary" onClick={() => { window.location.href = `/api/videocall/recording/${meetingId}`; }}>
+          <button className="btn btn-secondary" onClick={() => downloadRecording("video", meetingId, showToast)}>
             🎬 Download last recording
           </button>
         )}

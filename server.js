@@ -1220,10 +1220,9 @@ app.get('/api/meetings/:id', async (req, res) => {
 });
 
 app.post('/api/meetings/:id/token', async (req, res) => {
-  const uid = await verifyFirebaseToken(req);
-  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
-  const { participantName } = req.body || {};
-  if (!participantName) return res.status(400).json({ error: 'participantName is required' });
+  // Identity comes from the verified sign-in, never from the request body.
+  const { uid, email, approved } = await verifyFirebaseTokenDetailed(req);
+  if (!uid || !approved || !email) return res.status(401).json({ error: 'Sign in required.' });
   const meetingId = req.params.id;
   const meeting = await getMeeting(meetingId);
   if (!meeting) return res.status(404).json({ error: 'Meeting not found.' });
@@ -1238,7 +1237,7 @@ app.post('/api/meetings/:id/token', async (req, res) => {
     const at = new AccessToken(
       process.env.LIVEKIT_API_KEY,
       process.env.LIVEKIT_API_SECRET,
-      { identity: participantName }
+      { identity: email }
     );
     at.addGrant({ roomJoin: true, room: meetingId, canPublish: true, canSubscribe: true });
     const token = await at.toJwt();
@@ -1477,7 +1476,7 @@ app.post('/api/call/bridge', async (req, res) => {
   // A call can never run past the allowance: Twilio hangs up at what's left (90 min max).
   const callTimeLimitSec = phoneOwnerExempt ? CALL_HARD_TIME_LIMIT_SEC : Math.min(CALL_HARD_TIME_LIMIT_SEC, capSec - usageSec);
 
-  const room = `talkbridge-${Date.now()}`;
+  const room = `talkbridge-${globalThis.crypto.randomUUID()}`; // unguessable
   const recordFlag = record ? '1' : '0';
   try {
     const callA = await twilioClient.calls.create({
@@ -1515,6 +1514,7 @@ app.post('/api/call/bridge', async (req, res) => {
     callPairBySid.set(callA.sid, { room, otherSid: callB.sid, leg: 'A' });
     callPairBySid.set(callB.sid, { room, otherSid: callA.sid, leg: 'B' });
     if (record) {
+      saveRecordingOwner(room, uid);
       roomBySid.set(callA.sid, room);
       roomBySid.set(callB.sid, room);
     }
@@ -1576,16 +1576,62 @@ app.post('/api/call/stream-twiml', (req, res) => {
   res.send(twiml.toString());
 });
 // --- Call recording download ---
+// Recordings are private to the account that made them. A small "<name>.owner" file next to
+// each recording holds that account's uid (removed by the same 30-day cleanup). The app asks
+// for a link while signed in and gets a random address that works for 5 minutes.
+const RECORDING_LINK_MS = 5 * 60 * 1000;
+const recordingLinks = new Map(); // ticket -> { filePath, downloadName, expires }
+function saveRecordingOwner(name, uid) {
+  fs.writeFileSync(path.join(RECORDINGS_DIR, `${name}.owner`), String(uid));
+}
+function ownsRecording(name, uid) {
+  try {
+    return fs.readFileSync(path.join(RECORDINGS_DIR, `${name}.owner`), 'utf8') === uid;
+  } catch (e) {
+    return false;
+  }
+}
+app.post('/api/recordings/link', async (req, res) => {
+  const uid = await verifyFirebaseToken(req);
+  if (!uid) return res.status(401).json({ error: 'Sign in required.' });
+  const { kind, room } = req.body || {};
+  if ((kind !== 'video' && kind !== 'call') || typeof room !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(room)) {
+    return res.status(400).json({ error: 'Invalid recording request' });
+  }
+  try {
+    let file = null;
+    if (kind === 'call') {
+      if (ownsRecording(room, uid) && fs.existsSync(path.join(RECORDINGS_DIR, `${room}.wav`))) file = `${room}.wav`;
+    } else {
+      file = fs.readdirSync(RECORDINGS_DIR)
+        .filter((f) => f.startsWith(`videocall-${room}-`) && f.endsWith('.webm') && ownsRecording(f.slice(0, -5), uid))
+        .sort()
+        .pop() || null;
+    }
+    if (!file) return res.status(404).json({ error: 'No recording found. It may still be processing, so try again in a moment.' });
+    const now = Date.now();
+    for (const [key, link] of recordingLinks) if (link.expires < now) recordingLinks.delete(key);
+    const ticket = globalThis.crypto.randomUUID();
+    recordingLinks.set(ticket, {
+      filePath: path.join(RECORDINGS_DIR, file),
+      downloadName: kind === 'call' ? `talkbridge-${file.replace(/^talkbridge-/, 'call-')}` : `talkbridge-${file}`,
+      expires: now + RECORDING_LINK_MS,
+    });
+    return res.json({ url: `/api/recordings/download/${ticket}` });
+  } catch (err) {
+    console.error('[recording] link failed:', err.message);
+    return res.status(500).json({ error: 'Could not prepare the recording. Please try again.' });
+  }
+});
+app.get('/api/recordings/download/:ticket', (req, res) => {
+  const link = recordingLinks.get(req.params.ticket);
+  if (!link || link.expires < Date.now()) {
+    return res.status(404).send('This download link has expired. Go back to TalkBridge and tap Download again.');
+  }
+  res.download(link.filePath, link.downloadName);
+});
 app.get('/api/call/recording/:room', (req, res) => {
-  const room = req.params.room;
-  if (!/^[a-zA-Z0-9_-]+$/.test(room)) {
-    return res.status(400).json({ error: 'Invalid room id' });
-  }
-  const filePath = path.join(RECORDINGS_DIR, `${room}.wav`);
-  if (!fs.existsSync(filePath)) {
-    return res.status(404).json({ error: 'Recording not found - it may still be processing, or this call was not recorded.' });
-  }
-  res.download(filePath, `talkbridge-call-${room}.wav`);
+  res.status(410).json({ error: 'Refresh TalkBridge to download this recording.' });
 });
 // --- Video call recording (chunked upload from the browser's canvas+WebAudio
 // compositor - see VideoCall.jsx). Uploaded in ~5s chunks as the call happens rather
@@ -1594,20 +1640,30 @@ app.get('/api/call/recording/:room', (req, res) => {
 // needs Redis wired into the live production LiveKit server and only supports
 // S3/Azure/GCS output, not a local file on Apollo1 (confirmed against LiveKit's own
 // docs, Sept 6 session) - a plain chunked upload avoids both problems entirely. ---
-app.post('/api/videocall/recording/start', (req, res) => {
-  const { room } = req.body;
-  if (!room || !/^[a-zA-Z0-9_-]+$/.test(room)) {
+app.post('/api/videocall/recording/start', async (req, res) => {
+  const uid = await verifyFirebaseToken(req);
+  if (!uid) return res.status(401).json({ error: 'Sign in required to record.' });
+  const { room } = req.body || {};
+  if (typeof room !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(room)) {
     return res.status(400).json({ error: 'Invalid room id' });
   }
   const recordingId = `videocall-${room}-${Date.now()}`;
   const tmpPath = path.join(RECORDINGS_DIR, `${recordingId}.webm.part`);
+  try {
+    saveRecordingOwner(recordingId, uid);
+  } catch (err) {
+    console.error('[videocall-recording] could not save owner:', err.message);
+    return res.status(500).json({ error: 'Could not start the recording. Please try again.' });
+  }
   const stream = fs.createWriteStream(tmpPath);
-  videoRecordingSessions.set(recordingId, { stream, room, tmpPath, lastActivity: Date.now() });
+  videoRecordingSessions.set(recordingId, { stream, room, uid, tmpPath, lastActivity: Date.now() });
   console.log(`[videocall-recording] started ${recordingId}`);
   res.json({ recordingId });
 });
-app.post('/api/videocall/recording/:id/chunk', express.raw({ type: '*/*', limit: '25mb' }), (req, res) => {
+app.post('/api/videocall/recording/:id/chunk', express.raw({ type: '*/*', limit: '25mb' }), async (req, res) => {
+  const uid = await verifyFirebaseToken(req);
   const session = videoRecordingSessions.get(req.params.id);
+  if (!uid || (session && session.uid !== uid)) return res.status(403).json({ error: 'Not your recording' });
   if (!session) return res.status(404).json({ error: 'No such recording session (it may have already been stopped or timed out)' });
   session.lastActivity = Date.now();
   session.stream.write(req.body, (err) => {
@@ -1618,29 +1674,16 @@ app.post('/api/videocall/recording/:id/chunk', express.raw({ type: '*/*', limit:
     res.sendStatus(200);
   });
 });
-app.post('/api/videocall/recording/:id/stop', (req, res) => {
+app.post('/api/videocall/recording/:id/stop', async (req, res) => {
+  const uid = await verifyFirebaseToken(req);
   const session = videoRecordingSessions.get(req.params.id);
+  if (!uid || (session && session.uid !== uid)) return res.status(403).json({ error: 'Not your recording' });
   if (!session) return res.status(404).json({ error: 'No such recording session' });
   finalizeVideoRecordingSession(req.params.id, session);
   res.json({ ok: true });
 });
 app.get('/api/videocall/recording/:room', (req, res) => {
-  const room = req.params.room;
-  // Recordings from the old shared rooms are no longer downloadable by room name.
-  if (LEGACY_SHARED_ROOMS.has(room)) return res.status(404).json({ error: 'No recording found for this room' });
-  if (!/^[a-zA-Z0-9_-]+$/.test(room)) {
-    return res.status(400).json({ error: 'Invalid room id' });
-  }
-  fs.readdir(RECORDINGS_DIR, (err, files) => {
-    if (err) return res.status(500).json({ error: 'Could not read recordings' });
-    const matches = files.filter((f) => f.startsWith(`videocall-${room}-`) && f.endsWith('.webm'));
-    if (matches.length === 0) {
-      return res.status(404).json({ error: 'No recording found for this room' });
-    }
-    matches.sort();
-    const latest = matches[matches.length - 1];
-    res.download(path.join(RECORDINGS_DIR, latest), `talkbridge-videocall-${room}.webm`);
-  });
+  res.status(410).json({ error: 'Refresh TalkBridge to download this recording.' });
 });
 
 // --- Real-time captioning: /ws/transcribe ---
@@ -1739,6 +1782,38 @@ async function cleanupOldChatMessages() {
 }
 cleanupOldChatMessages();
 setInterval(cleanupOldChatMessages, 24 * 60 * 60 * 1000);
+
+// Retention: Video Call captions are only needed while the call is running, so they are
+// deleted once a call has been quiet for 24 hours. Meeting captions are not touched: they
+// feed the meeting notes and are kept with the host's account.
+const CALL_CAPTION_RETENTION_MS = 24 * 60 * 60 * 1000;
+async function cleanupVideoCallCaptions() {
+  if (!FIREBASE_DB_URL || !FIREBASE_DB_SECRET) return;
+  try {
+    const roomsRes = await fetch(`${FIREBASE_DB_URL}/chats.json?shallow=true&auth=${FIREBASE_DB_SECRET}`);
+    const rooms = await roomsRes.json();
+    if (!roomsRes.ok) throw new Error(`room list read failed (${roomsRes.status})`);
+    for (const room of Object.keys(rooms || {})) {
+      if (!LEGACY_SHARED_ROOMS.has(room) && !(PRIVATE_ROOM_RE.test(room) && room.startsWith('v-'))) continue;
+      const base = `${FIREBASE_DB_URL}/chats/${room}/captions.json`;
+      const lastRes = await fetch(`${base}?orderBy="$key"&limitToLast=1&auth=${FIREBASE_DB_SECRET}`);
+      const last = await lastRes.json();
+      if (!lastRes.ok) {
+        console.error(`[caption-retention] read failed for ${room}:`, lastRes.status);
+        continue;
+      }
+      const newest = last && Object.values(last)[0];
+      if (!newest || Date.now() - (newest.ts || 0) < CALL_CAPTION_RETENTION_MS) continue;
+      const delRes = await fetch(`${base}?auth=${FIREBASE_DB_SECRET}`, { method: 'DELETE' });
+      if (delRes.ok) console.log(`[caption-retention] deleted captions for video call ${room}`);
+      else console.error(`[caption-retention] delete failed for ${room}:`, delRes.status);
+    }
+  } catch (err) {
+    console.error('[caption-retention] cleanup failed:', err.message);
+  }
+}
+cleanupVideoCallCaptions();
+setInterval(cleanupVideoCallCaptions, 60 * 60 * 1000);
 // In-memory video call recording sessions (chunked upload in progress) - see the
 // /api/videocall/recording/* routes below. A session with no chunk activity for 5
 // minutes is assumed abandoned (crashed/closed tab that never called /stop) and is
