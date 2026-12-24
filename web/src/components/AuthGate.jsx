@@ -1,3 +1,4 @@
+import { apiFetch } from "../platform.js";
 import { useEffect, useState } from "react";
 import { useAuth } from "../hooks/useAuth.js";
 import { useToast } from "./Toast.jsx";
@@ -58,7 +59,7 @@ export default function AuthGate({ featureName, children }) {
     (async () => {
       try {
         const token = await getIdToken();
-        const res = await fetch("/api/access-status", {
+        const res = await apiFetch("/api/access-status", {
           headers: { Authorization: `Bearer ${token}` },
         });
         const data = await res.json();

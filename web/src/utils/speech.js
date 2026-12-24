@@ -1,3 +1,5 @@
+import { TextToSpeech } from "@capacitor-community/text-to-speech";
+import { isNative } from "../platform.js";
 // Shared TTS mechanics — pulled out of Translate.jsx during Phase 3 since Documents
 // needs the same speak-with-limited-language-warning behavior. Callers own the UI
 // feedback (toast / warning modal); this module just does the SpeechSynthesis work.
@@ -22,6 +24,13 @@ export const SPEECH_LANG_MAP = {
 };
 
 export function speakNow(text, langCode) {
+  if (isNative) {
+    // Android's WebView has no speechSynthesis, so use the phone's own speech engine.
+    TextToSpeech.speak({ text, lang: SPEECH_LANG_MAP[langCode] || langCode }).catch((e) =>
+      console.error("[speech] native speech failed:", langCode, e)
+    );
+    return;
+  }
   speechSynthesis.cancel();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = SPEECH_LANG_MAP[langCode] || langCode;
@@ -33,7 +42,7 @@ export function speakNow(text, langCode) {
  * Returns "unsupported" | "empty" | "warned" | "spoke" so callers can toast accordingly.
  */
 export function speakWithCheck(text, langCode, { onWarn } = {}) {
-  if (!window.speechSynthesis) return "unsupported";
+  if (!isNative && !window.speechSynthesis) return "unsupported";
   if (!text) return "empty";
   if (TTS_LIMITED.has(langCode)) {
     onWarn?.(() => speakNow(text, langCode));

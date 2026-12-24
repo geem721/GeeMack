@@ -1,3 +1,4 @@
+import { WS_ORIGIN, apiFetch } from "../platform.js";
 import { downloadRecording, getRecordingLink } from "../api/recordings.js";
 import { useEffect, useRef, useState } from "react";
 import { useToast } from "../components/Toast.jsx";
@@ -82,8 +83,7 @@ export default function Phone() {
   const contactListRef = useRef(null);
 
   function connectCaptions(room) {
-    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/call-captions?room=${room}`);
+    const ws = new WebSocket(`${WS_ORIGIN}/ws/call-captions?room=${room}`);
     captionWsRef.current = ws;
     ws.onmessage = (event) => {
       try {
@@ -107,7 +107,7 @@ export default function Phone() {
     const { callASid, callBSid, room, recorded } = callRef.current;
     if (!callASid && !callBSid) return;
     try {
-      await fetch("/api/call/hangup", {
+      await apiFetch("/api/call/hangup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ callASid, callBSid }),
@@ -190,7 +190,7 @@ export default function Phone() {
     setConnecting(true);
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch("/api/call/bridge", {
+      const res = await apiFetch("/api/call/bridge", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ partyA: a, partyB: b, langA: myLang, langB: theirLang, record: recordOn }),

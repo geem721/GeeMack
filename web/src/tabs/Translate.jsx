@@ -1,3 +1,4 @@
+import { WS_ORIGIN, isNative } from "../platform.js";
 import { useEffect, useRef, useState } from "react";
 import { AUTO_DETECT, LANGUAGES, languageLabel } from "../languages.js";
 import { useToast } from "../components/Toast.jsx";
@@ -159,8 +160,7 @@ export default function Translate() {
       .then((stream) => {
         if (dgMicRef.current !== session || session.finishing) { stream.getTracks().forEach((t) => t.stop()); return; }
         session.stream = stream;
-        const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/transcribe?lang=auto&interim=1`);
+        const ws = new WebSocket(`${WS_ORIGIN}/ws/transcribe?lang=${srcLang}&interim=1`);
         session.ws = ws;
         ws.onopen = () => {
           if (session.finishing) return;
@@ -175,7 +175,8 @@ export default function Translate() {
           };
           recorder.start(250);
           armSilence(silenceMs + 10000); // extra time to start talking
-          showToast(extendedListen ? "Listening (auto-detect, extended)…" : "Listening (auto-detect)…", 3000);
+          const mode = [srcLang === "auto" && "auto-detect", extendedListen && "extended"].filter(Boolean).join(", ");
+          showToast(mode ? `Listening (${mode})…` : "Listening…", 3000);
         };
         ws.onmessage = (event) => {
           let data;
@@ -245,7 +246,8 @@ export default function Translate() {
 
   function toggleMic() {
     if (isRecording && dgMicRef.current) { stopDgMic(true); return; }
-    if (!isRecording && srcLang === "auto") { startDgMic(); return; }
+    // The native app has no browser SpeechRecognition, so every language goes through the server there.
+    if (!isRecording && (isNative || srcLang === "auto")) { startDgMic(); return; }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
       showToast("Speech recognition not supported");

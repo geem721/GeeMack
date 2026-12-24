@@ -18,6 +18,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const app = express();
 
+// --- Native app access -------------------------------------------------------------
+// The Android and iOS apps serve their pages from these fixed local origins, so their
+// API calls are cross-origin. Only these two are allowed; sign-in still uses the Bearer
+// token (no cookies), so this does not let anyone skip authentication.
+const NATIVE_APP_ORIGINS = new Set(['https://localhost', 'capacitor://localhost']);
+app.use('/api', (req, res, next) => {
+  const origin = req.headers.origin;
+  if (!NATIVE_APP_ORIGINS.has(origin)) return next();
+  res.set('Access-Control-Allow-Origin', origin);
+  res.set('Vary', 'Origin');
+  if (req.method !== 'OPTIONS') return next();
+  res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE');
+  res.set('Access-Control-Allow-Headers', req.headers['access-control-request-headers'] || 'Content-Type, Authorization');
+  res.set('Access-Control-Max-Age', '600');
+  res.sendStatus(204);
+});
+
 // --- Stripe client + webhook -----------------------------------------------------
 // TEST MODE ONLY until EIN -> bank -> Stripe business verification is fully done (see
 // PROJECT_LOG.md, 2026-10-26 entries). STRIPE_SECRET_KEY must stay a sk_test_... key

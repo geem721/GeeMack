@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@capacitor-community/text-to-speech": "9.0.0",
     "@capacitor/android": "9.2.1",
     "@capacitor/core": "9.2.1",
     "firebase": "^10.12.2",

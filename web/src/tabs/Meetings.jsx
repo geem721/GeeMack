@@ -1,3 +1,4 @@
+import { WS_ORIGIN, apiFetch, pageUrl } from "../platform.js";
 import { useEffect, useRef, useState } from "react";
 import { Room, RoomEvent, DisconnectReason, Track, createLocalVideoTrack, createLocalAudioTrack, createLocalScreenTracks } from "livekit-client";
 
@@ -386,8 +387,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     navigator.mediaDevices
       .getUserMedia({ audio: true })
       .then((stream) => {
-        const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/transcribe?lang=${lang}`);
+        const ws = new WebSocket(`${WS_ORIGIN}/ws/transcribe?lang=${lang}`);
         captionWsRef.current = ws;
         ws.onopen = () => {
           const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
@@ -492,7 +492,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     if (recordingBusy || isRecordingMineRef.current || recordingBanner) return;
     setRecordingBusy(true);
     try {
-      const res = await fetch("/api/videocall/recording/start", {
+      const res = await apiFetch("/api/videocall/recording/start", {
         method: "POST",
         headers: await signedInHeaders(),
         body: JSON.stringify({ room: meetingId }),
@@ -550,7 +550,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
         if (e.data.size === 0) return;
         uploadQueue = uploadQueue.then(async () => {
           try {
-            const up = await fetch(`/api/videocall/recording/${recordingId}/chunk`, {
+            const up = await apiFetch(`/api/videocall/recording/${recordingId}/chunk`, {
               method: "POST",
               headers: await signedInHeaders("application/octet-stream"),
               body: e.data,
@@ -600,7 +600,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
       if (rec.getUploadQueue) await rec.getUploadQueue();
       if (rec.audioCtx) await rec.audioCtx.close().catch(() => {});
       if (rec.recordingId) {
-        await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST", headers: await signedInHeaders() });
+        await apiFetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST", headers: await signedInHeaders() });
       }
       await set(ref(db, `chats/${rec.meetingId}/recording`), { active: false });
       setLastRecordingMeeting(rec.meetingId);
@@ -628,7 +628,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     }
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch("/api/meetings/create", {
+      const res = await apiFetch("/api/meetings/create", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ title: titleInput.trim() || undefined, hostName: user.email, scheduledFor: scheduledForMs || undefined }),
@@ -666,7 +666,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     setStage("preview");
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/meetings/${id}`, {
+      const res = await apiFetch(`/api/meetings/${id}`, {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const data = await res.json();
@@ -690,7 +690,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     setConnecting(true);
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/meetings/${id}/token`, {
+      const res = await apiFetch(`/api/meetings/${id}/token`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({}),
@@ -794,7 +794,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
       videoHeartbeatRef.current = setInterval(async () => {
         try {
           const hbToken = await auth.currentUser.getIdToken();
-          const hbRes = await fetch("/api/videocall/heartbeat", {
+          const hbRes = await apiFetch("/api/videocall/heartbeat", {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${hbToken}` },
             body: JSON.stringify({ room: id }),
@@ -894,7 +894,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     setPastMeetingsLoading(true);
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch("/api/meetings", {
+      const res = await apiFetch("/api/meetings", {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const data = await res.json();
@@ -910,7 +910,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     setEndBusy(true);
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/meetings/${meetingId}/end`, {
+      const res = await apiFetch(`/api/meetings/${meetingId}/end`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
       });
@@ -927,7 +927,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
   async function kickParticipant(identity) {
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/meetings/${meetingId}/kick`, {
+      const res = await apiFetch(`/api/meetings/${meetingId}/kick`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ participantIdentity: identity }),
@@ -943,7 +943,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     const nextMuted = !mutedMap[identity];
     try {
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch(`/api/meetings/${meetingId}/mute`, {
+      const res = await apiFetch(`/api/meetings/${meetingId}/mute`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ participantIdentity: identity, muted: nextMuted }),
@@ -956,7 +956,7 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     }
   }
   function inviteLink() {
-    return `${window.location.origin}${window.location.pathname}?tab=meetings&meeting=${meetingId}`;
+    return `${pageUrl()}?tab=meetings&meeting=${meetingId}`;
   }
   function copyInviteLink() {
     navigator.clipboard.writeText(inviteLink()).then(() => showToast("Invite link copied! Send it to anyone.", 3000));

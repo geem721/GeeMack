@@ -1,6 +1,7 @@
 // Private room codes, shared by Group Chat and Video Call. The server creates every code
 // (POST /api/private-rooms). "v-" codes are video calls and "g-" codes are group chats.
 // This replaced the fixed shared rooms (general, support, ...), which put strangers together.
+import { apiFetch, pageUrl } from "./platform.js";
 import { auth } from "./firebase.js";
 
 const CODE = /\b([vg])-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}\b/i;
@@ -13,13 +14,13 @@ export function findRoomCode(kind, text) {
 }
 
 export function inviteUrl(kind, room) {
-  const base = `${window.location.origin}${window.location.pathname}`;
+  const base = pageUrl();
   return kind === "video" ? `${base}?tab=videocall&room=${room}` : `${base}?room=${room}`;
 }
 
 async function request(path, options = {}) {
   const idToken = await auth.currentUser.getIdToken();
-  const res = await fetch(path, {
+  const res = await apiFetch(path, {
     ...options,
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
   });

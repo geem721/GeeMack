@@ -1,3 +1,4 @@
+import { WS_ORIGIN, apiFetch } from "../platform.js";
 import { useEffect, useRef, useState } from "react";
 import { Room, RoomEvent, DisconnectReason, createLocalVideoTrack, createLocalAudioTrack } from "livekit-client";
 import { ref, push, onValue, off, query, limitToLast, serverTimestamp, set } from "firebase/database";
@@ -275,8 +276,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
     navigator.mediaDevices
       .getUserMedia({ audio: true })
       .then((stream) => {
-        const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-        const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/transcribe?lang=${lang}`);
+        const ws = new WebSocket(`${WS_ORIGIN}/ws/transcribe?lang=${lang}`);
         captionWsRef.current = ws;
         ws.onopen = () => {
           const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
@@ -393,7 +393,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
     if (recordingBusy || isRecordingMineRef.current || recordingBanner) return;
     setRecordingBusy(true);
     try {
-      const res = await fetch("/api/videocall/recording/start", {
+      const res = await apiFetch("/api/videocall/recording/start", {
         method: "POST",
         headers: await signedInHeaders(),
         body: JSON.stringify({ room }),
@@ -461,7 +461,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
         if (e.data.size === 0) return;
         uploadQueue = uploadQueue.then(async () => {
           try {
-            const up = await fetch(`/api/videocall/recording/${recordingId}/chunk`, {
+            const up = await apiFetch(`/api/videocall/recording/${recordingId}/chunk`, {
               method: "POST",
               headers: await signedInHeaders("application/octet-stream"),
               body: e.data,
@@ -512,7 +512,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       if (rec.getUploadQueue) await rec.getUploadQueue();
       if (rec.audioCtx) await rec.audioCtx.close().catch(() => {});
       if (rec.recordingId) {
-        await fetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST", headers: await signedInHeaders() });
+        await apiFetch(`/api/videocall/recording/${rec.recordingId}/stop`, { method: "POST", headers: await signedInHeaders() });
       }
       await set(ref(db, `chats/${roomRef.current}/recording`), { active: false });
       setLastRecordingRoom(roomRef.current);
@@ -539,7 +539,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
     try {
       const roomId = code || (await createPrivateRoom("video"));
       const idToken = await auth.currentUser.getIdToken();
-      const res = await fetch("/api/livekit-token", {
+      const res = await apiFetch("/api/livekit-token", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${idToken}` },
         body: JSON.stringify({ roomName: roomId }),
@@ -602,7 +602,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
       videoHeartbeatRef.current = setInterval(async () => {
         try {
           const hbToken = await auth.currentUser.getIdToken();
-          const hbRes = await fetch("/api/videocall/heartbeat", {
+          const hbRes = await apiFetch("/api/videocall/heartbeat", {
             method: "POST",
             headers: { "Content-Type": "application/json", Authorization: `Bearer ${hbToken}` },
             body: JSON.stringify({ room: roomId }),

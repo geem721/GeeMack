@@ -1,3 +1,4 @@
+import { apiFetch } from "../platform.js";
 import { useState } from "react";
 import { EmailAuthProvider, reauthenticateWithCredential, signOut } from "firebase/auth";
 import { auth } from "../firebase.js";
@@ -37,7 +38,7 @@ export default function DeleteAccountSection() {
     }
     try {
       const token = await user.getIdToken(true);
-      const res = await fetch("/api/account/delete", {
+      const res = await apiFetch("/api/account/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ confirm: "DELETE" }),
