@@ -210,3 +210,20 @@
     letter-spacing: -0.3px;
   }
 }
+
+.app-build {
+  margin-top: 24px;
+  text-align: center;
+  font-size: 12px;
+  opacity: 0.6;
+}
+
+/* Phones: one language per row, so names like "English" aren't cut off. */
+@media (max-width: 600px) {
+  .app-shell .tab-content .lang-bar:has(> .gc-lang-caption:first-child) {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 8px 10px;
+    align-items: center;
+  }
+}

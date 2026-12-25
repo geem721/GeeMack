@@ -313,6 +313,7 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
         </button>
       </div>
       <div className="lang-bar gc-lang-bar">
+        <span className="gc-lang-caption">I write in</span>
         <select className="lang-sel" value={srcLang} onChange={(e) => setSrcLang(e.target.value)}>
           {LANGUAGES.map((l) => (
             <option key={l.code} value={l.code}>
@@ -320,7 +321,7 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
             </option>
           ))}
         </select>
-        <span className="gc-lang-caption">I write in</span>
+        <span className="gc-lang-caption">show me</span>
         <select className="lang-sel" value={tgtLang} onChange={(e) => setTgtLang(e.target.value)}>
           {LANGUAGES.map((l) => (
             <option key={l.code} value={l.code}>
@@ -328,7 +329,6 @@ function GroupChatPanel({ user, onSignOut, initialRoom }) {
             </option>
           ))}
         </select>
-        <span className="gc-lang-caption">show me</span>
       </div>
       <div className="gc-feed" ref={feedRef}>
         {messages === null && <div className="gc-feed-status">Loading…</div>}

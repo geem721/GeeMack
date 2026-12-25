@@ -134,6 +134,7 @@ export default function App() {
                   <ActiveComponent />
                 )}
               </Suspense>
+              {active.key === "settings" && <div className="app-build">TalkBridge build {__BUILD_TIME__}</div>}
             </main>
           </div>
             </PlanGate>

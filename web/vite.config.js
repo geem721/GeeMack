@@ -7,6 +7,10 @@ import react from '@vitejs/plugin-react'
 // at the React build's directory instead of /var/www/talkbridge, and the now-redundant
 // /react-preview/ location block removed) -- deploying only one half would 404 every
 // asset (old base baked into old JS/CSS references vs. new nginx root, or vice versa).
+// Shown at the bottom of Settings so testers can tell which build they have.
+const buildTime = new Date().toLocaleString('en-US', { timeZone: 'America/Chicago', dateStyle: 'medium', timeStyle: 'short' })
+
 export default defineConfig({
   plugins: [react()],
+  define: { __BUILD_TIME__: JSON.stringify(buildTime) },
 })

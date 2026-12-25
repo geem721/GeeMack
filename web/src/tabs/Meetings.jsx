@@ -1,4 +1,5 @@
-import { WS_ORIGIN, apiFetch, pageUrl } from "../platform.js";
+import { apiFetch, pageUrl } from "../platform.js";
+import { openCaptionStream } from "../captionStream.js";
 import { useEffect, useRef, useState } from "react";
 import { Room, RoomEvent, DisconnectReason, Track, createLocalVideoTrack, createLocalAudioTrack, createLocalScreenTracks } from "livekit-client";
 
@@ -89,7 +90,6 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
   const screenTrackRef = useRef(null);
   const videoHeartbeatRef = useRef(null);
   const captionWsRef = useRef(null);
-  const captionRecorderRef = useRef(null);
   const captionOffRef = useRef(null);
   const [captionLines, setCaptionLines] = useState([]); // Sept 23: visible caption strip
   const capHideTimerRef = useRef(null); // Sept 24: auto-hide CC bar after 6s of silence
@@ -383,46 +383,21 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
     }
   }
   function startCaptionStream() {
-    const lang = speakLangRef.current;
-    navigator.mediaDevices
-      .getUserMedia({ audio: true })
-      .then((stream) => {
-        const ws = new WebSocket(`${WS_ORIGIN}/ws/transcribe?lang=${lang}`);
-        captionWsRef.current = ws;
-        ws.onopen = () => {
-          const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
-          captionRecorderRef.current = recorder;
-          recorder.ondataavailable = (e) => {
-            if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-              e.data.arrayBuffer().then((buf) => ws.send(buf));
-            }
-          };
-          recorder.start(250);
-        };
-        ws.onmessage = (event) => {
-          const data = JSON.parse(event.data);
-          if (data.type === "transcript" && data.text) {
-            const captionsRef = ref(db, `chats/${meetingIdRef.current}/captions`);
-            import("firebase/database").then(({ push, serverTimestamp: sts }) => {
-              push(captionsRef, { from: user.email, text: data.text, ts: sts() }).catch((err) =>
-                console.error("[caption] firebase push FAILED:", err),
-              );
-            });
-          }
-        };
-        ws.onerror = (e) => console.error("Caption WS error:", e);
-      })
-      .catch((err) => console.error("Mic access error for captions:", err));
+    captionWsRef.current = openCaptionStream({
+      getTrack: () => recordingRef.current.localAudioTrack?.mediaStreamTrack,
+      lang: speakLangRef.current,
+      onText: (text) => {
+        import("firebase/database").then(({ push, serverTimestamp: sts }) => {
+          push(ref(db, `chats/${meetingIdRef.current}/captions`), { from: user.email, text, ts: sts() }).catch((err) =>
+            console.error("[caption] firebase push FAILED:", err),
+          );
+        });
+      },
+    });
   }
   function stopOutgoingCaptionStream() {
-    if (captionRecorderRef.current && captionRecorderRef.current.state !== "inactive") {
-      captionRecorderRef.current.stop();
-    }
-    captionRecorderRef.current = null;
-    if (captionWsRef.current) {
-      captionWsRef.current.close();
-      captionWsRef.current = null;
-    }
+    captionWsRef.current?.stop();
+    captionWsRef.current = null;
   }
   function stopCaptionStream() {
     stopOutgoingCaptionStream();
@@ -1310,14 +1285,14 @@ function MeetingsPanel({ user, onSignOut, initialMeetingId }) {
         )}
         {wbOpen && <Whiteboard meetingId={meetingId} user={user} isHost={isHost} showLang={showLang} speakLang={speakLang} />}
         <div className="lang-bar gc-lang-bar">
+          <span className="gc-lang-caption">I speak</span>
           <select className="lang-sel" value={speakLang} onChange={(e) => onSpeakLangChange(e.target.value)}>
             {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.flag} {l.label}</option>)}
           </select>
-          <span className="gc-lang-caption">I speak</span>
+          <span className="gc-lang-caption">captions in</span>
           <select className="lang-sel" value={showLang} onChange={(e) => setShowLang(e.target.value)}>
             {LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.flag} {l.label}</option>)}
           </select>
-          <span className="gc-lang-caption">captions in</span>
         </div>
         <button className="btn btn-danger vc-call-btn" onClick={async () => { await leaveCall(); resetToLanding(); }}>
           🔴 Leave Meeting
