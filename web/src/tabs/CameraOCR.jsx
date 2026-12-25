@@ -3,6 +3,7 @@ import { useToast } from "../components/Toast.jsx";
 import Modal from "../components/Modal.jsx";
 import { callTranslate } from "../api/translate.js";
 import { useSettings } from "../hooks/useSettings.jsx";
+import { isNative } from "../platform.js";
 import "./CameraOCR.css";
 
 // Same limited language subsets as the legacy Camera OCR panel (public/index.html) —
@@ -65,6 +66,10 @@ const TESSERACT_AUTO_GROUPS = ["eng+spa+fra+deu", "chi_sim+jpn+kor+ara+rus+hin"]
 
 const AUTO_CAPTURE_INTERVAL_MS = 4000;
 
+// Phones can hide their second camera until permission is granted, so counting cameras
+// would wrongly treat them as laptops.
+const isPhone = isNative || /Android|iPhone|iPad/i.test(navigator.userAgent);
+
 export default function CameraOCR() {
   const { showToast } = useToast();
 
@@ -106,6 +111,7 @@ export default function CameraOCR() {
   // "point your camera at a document" doesn't work there the way it does on a phone.
   // When we can only see one video input, steer people toward uploading a photo instead.
   useEffect(() => {
+    if (isPhone) return;
     navigator.mediaDevices
       ?.enumerateDevices?.()
       .then((devices) => {
@@ -118,7 +124,12 @@ export default function CameraOCR() {
   async function startCamera() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: useBackCamera ? "environment" : "user" },
+        // Ask for a sharp picture: the usual default (about 640x480) is too coarse for text.
+        video: {
+          facingMode: useBackCamera ? "environment" : "user",
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        },
       });
       streamRef.current = stream;
       if (videoRef.current) videoRef.current.srcObject = stream;
@@ -153,6 +164,7 @@ export default function CameraOCR() {
   const OCR_MAX_SIDE = 2400;
   const OCR_TIMEOUT_MS = 120000;
   const OCR_EARLY_STOP_CONFIDENCE = 85;
+  const OCR_MIN_CONFIDENCE = 50; // below this Tesseract is guessing at blur or background
 
   function ocrLogger(prefix) {
     return (m) => {
@@ -224,10 +236,13 @@ export default function CameraOCR() {
         );
       });
       const {
-        data: { text },
+        data: { text, confidence },
       } = await Promise.race([recognizeCanvas(), ocrTimeout]).finally(() => clearTimeout(ocrTimer));
-      setOcrProgress("Translating…");
       const cleanedText = text.trim().replace(/\n{3,}/g, "\n\n");
+      if (cleanedText && confidence < OCR_MIN_CONFIDENCE) {
+        throw new Error("No clear text found. Fill the frame with the text, hold steady, and try again.");
+      }
+      setOcrProgress("Translating…");
       if (!cleanedText) {
         showToast("No text detected");
         setBusy(false);

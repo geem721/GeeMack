@@ -154,3 +154,59 @@
 
 /* Sept 24: tile captions hidden -- the fixed bottom CC bar is the single caption display (tile overlay clipped 2-line text and duplicated the bar) */
 .vc-tile-caption { display: none !important; }
+
+.app-header-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.app-user-email {
+  font-size: 14px;
+  opacity: 0.8;
+}
+
+/* Phones: title, theme switch and Sign Out on one row, email underneath. */
+@media (max-width: 600px) {
+  .app-shell .app-header {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 14px 16px 10px;
+  }
+  .app-header-right {
+    display: contents;
+  }
+  .app-header .theme-toggle {
+    margin-left: auto;
+  }
+  .theme-toggle-label {
+    display: none;
+  }
+  .app-shell .app-header .btn {
+    flex: none;
+    width: auto;
+    padding: 8px 12px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .app-user-email {
+    order: 1;
+    flex: 0 0 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+  .app-shell .tab-content .lang-bar {
+    gap: 4px;
+  }
+  .app-shell .tab-content .lang-sel {
+    min-width: 0;
+    padding-left: 6px;
+    padding-right: 0;
+    letter-spacing: -0.3px;
+  }
+}

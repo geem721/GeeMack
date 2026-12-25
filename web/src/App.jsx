@@ -93,7 +93,7 @@ export default function App() {
           <div className="app-shell">
             <header className="app-header">
               <span className="app-title">TalkBridge</span>
-              <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 12 }}>
+              <div className="app-header-right">
                 <button
                   type="button"
                   className="theme-toggle"
@@ -102,9 +102,9 @@ export default function App() {
                   onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
                 >
                   <span className="theme-toggle-track"><span className="theme-toggle-thumb" /></span>
-                  <span>{theme === "dark" ? "Dark" : "Light"}</span>
+                  <span className="theme-toggle-label">{theme === "dark" ? "Dark" : "Light"}</span>
                 </button>
-                <span style={{ fontSize: 14, opacity: 0.8 }}>{user.email}</span>
+                <span className="app-user-email">{user.email}</span>
                 <button className="btn btn-secondary" onClick={signOutUser}>
                   Sign Out
                 </button>
