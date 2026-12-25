@@ -1,4 +1,5 @@
-import { WS_ORIGIN, apiFetch } from "../platform.js";
+import { apiFetch } from "../platform.js";
+import { openCaptionStream } from "../captionStream.js";
 import { useEffect, useRef, useState } from "react";
 import { Room, RoomEvent, DisconnectReason, createLocalVideoTrack, createLocalAudioTrack } from "livekit-client";
 import { ref, push, onValue, off, query, limitToLast, serverTimestamp, set } from "firebase/database";
@@ -66,7 +67,6 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
   const livekitRoomRef = useRef(null);
   const videoHeartbeatRef = useRef(null);
   const captionWsRef = useRef(null);
-  const captionRecorderRef = useRef(null);
   const captionOffRef = useRef(null);
   const speakLangRef = useRef(speakLang);
   const showLangRef = useRef(showLang);
@@ -272,50 +272,19 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
     console.log("[caption] displayed on tile", identity, ":", text);
   }
   function startCaptionStream() {
-    const lang = speakLangRef.current;
-    navigator.mediaDevices
-      .getUserMedia({ audio: true })
-      .then((stream) => {
-        const ws = new WebSocket(`${WS_ORIGIN}/ws/transcribe?lang=${lang}`);
-        captionWsRef.current = ws;
-        ws.onopen = () => {
-          const recorder = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
-          captionRecorderRef.current = recorder;
-          recorder.ondataavailable = (e) => {
-            if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-              e.data.arrayBuffer().then((buf) => ws.send(buf));
-            }
-          };
-          recorder.start(250);
-        };
-        ws.onmessage = (event) => {
-          const data = JSON.parse(event.data);
-          if (data.type === "transcript" && data.text) {
-            const captionsRef = ref(db, `chats/${roomRef.current}/captions`);
-            // push() returned a promise that was never awaited or checked — a silent
-            // Firebase failure here (e.g. a security-rules permission issue on the
-            // `captions` path specifically, as opposed to `messages`/`presence` which
-            // Group Chat already writes to successfully) would look identical to
-            // "captions just aren't showing up" from the receiving end, with nothing in
-            // the console to tell them apart. Logging both outcomes explicitly.
-            push(captionsRef, { from: user.email, text: data.text, ts: serverTimestamp() })
-              .then(() => console.log("[caption] pushed to firebase:", data.text))
-              .catch((err) => console.error("[caption] firebase push FAILED:", err));
-          }
-        };
-        ws.onerror = (e) => console.error("Caption WS error:", e);
-      })
-      .catch((err) => console.error("Mic access error for captions:", err));
+    captionWsRef.current = openCaptionStream({
+      getTrack: () => recordingRef.current.localAudioTrack?.mediaStreamTrack,
+      lang: speakLangRef.current,
+      onText: (text) => {
+        push(ref(db, `chats/${roomRef.current}/captions`), { from: user.email, text, ts: serverTimestamp() })
+          .then(() => console.log("[caption] pushed to firebase:", text))
+          .catch((err) => console.error("[caption] firebase push FAILED:", err));
+      },
+    });
   }
   function stopOutgoingCaptionStream() {
-    if (captionRecorderRef.current && captionRecorderRef.current.state !== "inactive") {
-      captionRecorderRef.current.stop();
-    }
-    captionRecorderRef.current = null;
-    if (captionWsRef.current) {
-      captionWsRef.current.close();
-      captionWsRef.current = null;
-    }
+    captionWsRef.current?.stop();
+    captionWsRef.current = null;
   }
   function stopCaptionStream() {
     stopOutgoingCaptionStream();
@@ -716,6 +685,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
         <div className="vc-recording-banner">🔴 This call is being recorded by {recordingBanner.startedBy}</div>
       )}
       <div className="lang-bar gc-lang-bar">
+        <span className="gc-lang-caption">I speak</span>
         <select
           className="lang-sel"
           value={speakLang}
@@ -727,7 +697,7 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
             </option>
           ))}
         </select>
-        <span className="gc-lang-caption">I speak</span>
+        <span className="gc-lang-caption">captions in</span>
         <select className="lang-sel" value={showLang} onChange={(e) => setShowLang(e.target.value)}>
           {LANGUAGES.map((l) => (
             <option key={l.code} value={l.code}>
@@ -735,7 +705,6 @@ function VideoCallPanel({ user, onSignOut, initialRoom }) {
             </option>
           ))}
         </select>
-        <span className="gc-lang-caption">captions in</span>
       </div>
       <button
         className={"btn " + (callActive ? "btn-danger" : "btn-secondary") + " vc-call-btn"}
